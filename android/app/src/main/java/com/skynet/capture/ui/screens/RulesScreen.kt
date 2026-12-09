@@ -1,0 +1,825 @@
+package com.skynet.capture.ui.screens
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PauseCircle
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.skynet.capture.data.model.BreakpointRule
+import com.skynet.capture.data.model.CreateBreakpointRuleRequest
+import com.skynet.capture.data.model.CreateRewriteRuleRequest
+import com.skynet.capture.data.model.PendingBreakpoint
+import com.skynet.capture.data.model.RewriteRule
+import com.skynet.capture.ui.SkyNetUiState
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RulesScreen(
+    state: SkyNetUiState,
+    onRefresh: () -> Unit,
+    onCreateRewriteRule: (CreateRewriteRuleRequest) -> Unit,
+    onToggleRewriteRule: (Long) -> Unit,
+    onDeleteRewriteRule: (Long) -> Unit,
+    onCreateBreakpointRule: (CreateBreakpointRuleRequest) -> Unit,
+    onToggleBreakpointRule: (Long) -> Unit,
+    onDeleteBreakpointRule: (Long) -> Unit,
+    onOpenPendingBreakpoint: () -> Unit
+) {
+    var selectedSubTab by remember { mutableIntStateOf(0) }
+    var showCreateRewriteDialog by remember { mutableStateOf(false) }
+    var showCreateBreakpointDialog by remember { mutableStateOf(false) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("规则与断点", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "重写 ${state.rewriteRules.size} 条 · 断点 ${state.breakpointRules.size} 条",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onRefresh) {
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新规则")
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = {
+                    if (selectedSubTab == 0) {
+                        showCreateRewriteDialog = true
+                    } else {
+                        showCreateBreakpointDialog = true
+                    }
+                }
+            ) {
+                Icon(Icons.Default.Add, contentDescription = "新增规则")
+            }
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            if (state.pendingBreakpoints.isNotEmpty()) {
+                PendingBreakpointBanner(
+                    pendingCount = state.pendingBreakpoints.size,
+                    onClick = onOpenPendingBreakpoint
+                )
+            }
+
+            TabRow(selectedTabIndex = selectedSubTab) {
+                Tab(
+                    selected = selectedSubTab == 0,
+                    onClick = { selectedSubTab = 0 },
+                    text = { Text("重写 / Mock (${state.rewriteRules.size})") }
+                )
+                Tab(
+                    selected = selectedSubTab == 1,
+                    onClick = { selectedSubTab = 1 },
+                    text = { Text("断点 (${state.breakpointRules.size})") }
+                )
+            }
+
+            when (selectedSubTab) {
+                0 -> RewriteRulesList(
+                    rules = state.rewriteRules,
+                    isDaemonOnline = state.isDaemonOnline,
+                    onToggle = onToggleRewriteRule,
+                    onDelete = onDeleteRewriteRule
+                )
+                1 -> BreakpointRulesList(
+                    rules = state.breakpointRules,
+                    isDaemonOnline = state.isDaemonOnline,
+                    onToggle = onToggleBreakpointRule,
+                    onDelete = onDeleteBreakpointRule
+                )
+            }
+        }
+    }
+
+    if (showCreateRewriteDialog) {
+        CreateRewriteRuleDialog(
+            onDismiss = { showCreateRewriteDialog = false },
+            onConfirm = { req ->
+                showCreateRewriteDialog = false
+                onCreateRewriteRule(req)
+            }
+        )
+    }
+
+    if (showCreateBreakpointDialog) {
+        CreateBreakpointRuleDialog(
+            onDismiss = { showCreateBreakpointDialog = false },
+            onConfirm = { req ->
+                showCreateBreakpointDialog = false
+                onCreateBreakpointRule(req)
+            }
+        )
+    }
+}
+
+@Composable
+fun PendingBreakpointBanner(
+    pendingCount: Int,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        color = Color(0xFFD97706)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.PauseCircle,
+                contentDescription = null,
+                tint = Color.White
+            )
+            Text(
+                text = "⏸ 命中断点 ($pendingCount 个等待处理) — 点击编辑并放行",
+                color = Color.White,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+fun BreakpointEditorDialog(
+    pending: PendingBreakpoint,
+    onDismiss: () -> Unit,
+    onResolve: (action: String, status: Int, headersText: String, bodyText: String) -> Unit
+) {
+    val isResponsePhase = pending.phase.equals("response", ignoreCase = true)
+    var statusText by remember(pending.id) {
+        mutableStateOf(if (pending.status > 0) pending.status.toString() else "200")
+    }
+    var headersText by remember(pending.id) {
+        mutableStateOf(
+            pending.headers.joinToString("\n") { pair ->
+                "${pair.getOrNull(0).orEmpty()}: ${pair.getOrNull(1).orEmpty()}"
+            }
+        )
+    }
+    var bodyText by remember(pending.id) { mutableStateOf(pending.bodyText) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val phaseColor = if (isResponsePhase) Color(0xFF059669) else Color(0xFFD97706)
+                Surface(
+                    color = phaseColor.copy(alpha = 0.18f),
+                    shape = RoundedCornerShape(4.dp)
+                ) {
+                    Text(
+                        text = pending.phase.uppercase(),
+                        color = phaseColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                Text("断点编辑 #${pending.id}", style = MaterialTheme.typography.titleMedium)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    MethodPill(method = pending.method)
+                    Text(
+                        text = pending.url,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                if (isResponsePhase) {
+                    OutlinedTextField(
+                        value = statusText,
+                        onValueChange = { statusText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("HTTP Status") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                OutlinedTextField(
+                    value = headersText,
+                    onValueChange = { headersText = it },
+                    label = { Text("Headers (Key: Value 每行一条)") },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = bodyText,
+                    onValueChange = { bodyText = it },
+                    label = { Text(if (isResponsePhase) "Response Body" else "Request Body") },
+                    minLines = 4,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text(
+                    text = "提示：60 秒内未操作将由守护进程自动放行，避免目标应用卡死。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val statusInt = statusText.toIntOrNull() ?: if (isResponsePhase) 200 else 0
+                    onResolve("continue", statusInt, headersText, bodyText)
+                }
+            ) {
+                Text("放行 (Continue)")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = onDismiss) {
+                    Text("稍后")
+                }
+                OutlinedButton(
+                    onClick = {
+                        val statusInt = statusText.toIntOrNull() ?: 0
+                        onResolve("abort", statusInt, headersText, bodyText)
+                    },
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    )
+                ) {
+                    Text("中止请求")
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun RewriteRulesList(
+    rules: List<RewriteRule>,
+    isDaemonOnline: Boolean,
+    onToggle: (Long) -> Unit,
+    onDelete: (Long) -> Unit
+) {
+    if (rules.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = "暂无重写 / Map Local 规则",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (isDaemonOnline) "点击右下角 + 添加本地 Mock 或 Header 重写规则"
+                    else "请先启动 Daemon 后管理规则",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        return
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 88.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        items(rules, key = { it.id }) { rule ->
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val isMock = rule.actionType == "map_local"
+                            val badgeColor = if (isMock) Color(0xFF7C3AED) else Color(0xFF0284C7)
+                            Surface(
+                                color = badgeColor.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = if (isMock) "MOCK" else "HEADERS",
+                                    color = badgeColor,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                            if (rule.method.isNotBlank()) {
+                                MethodPill(method = rule.method)
+                            }
+                            Text(
+                                text = rule.name.ifBlank { "未命名规则 #${rule.id}" },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = rule.urlPattern,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val detailLine = if (rule.actionType == "map_local") {
+                            "HTTP ${rule.mockStatus} · ${rule.mockContentType.ifBlank { "text/plain" }} · ${rule.mockBody.length} chars"
+                        } else {
+                            "+${rule.addReqHeaders.size} 请求头 · +${rule.addResHeaders.size} 响应头"
+                        }
+                        Text(
+                            text = detailLine,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Switch(
+                        checked = rule.enabled,
+                        onCheckedChange = { onToggle(rule.id) }
+                    )
+                    IconButton(onClick = { onDelete(rule.id) }) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "删除规则",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BreakpointRulesList(
+    rules: List<BreakpointRule>,
+    isDaemonOnline: Boolean,
+    onToggle: (Long) -> Unit,
+    onDelete: (Long) -> Unit
+) {
+    if (rules.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = "暂无断点规则",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (isDaemonOnline) "点击右下角 + 添加请求前 / 响应后断点"
+                    else "请先启动 Daemon 后管理断点",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        return
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 88.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        items(rules, key = { it.id }) { rule ->
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val (phaseLabel, phaseColor) = when (rule.phase.lowercase()) {
+                                "request" -> "请求前" to Color(0xFFD97706)
+                                "response" -> "响应后" to Color(0xFF059669)
+                                else -> "双向" to Color(0xFFDC2626)
+                            }
+                            Surface(
+                                color = phaseColor.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = phaseLabel,
+                                    color = phaseColor,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                            if (rule.method.isNotBlank()) {
+                                MethodPill(method = rule.method)
+                            }
+                            Text(
+                                text = rule.name.ifBlank { "未命名断点 #${rule.id}" },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = rule.urlPattern,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Switch(
+                        checked = rule.enabled,
+                        onCheckedChange = { onToggle(rule.id) }
+                    )
+                    IconButton(onClick = { onDelete(rule.id) }) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "删除断点",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CreateRewriteRuleDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (CreateRewriteRuleRequest) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var urlPattern by remember { mutableStateOf("") }
+    var method by remember { mutableStateOf("") }
+    var actionType by remember { mutableStateOf("map_local") }
+    var mockStatus by remember { mutableStateOf("200") }
+    var mockContentType by remember { mutableStateOf("application/json") }
+    var mockBody by remember { mutableStateOf("{\"mock\":true}") }
+    var addReqHeadersText by remember { mutableStateOf("") }
+    var addResHeadersText by remember { mutableStateOf("X-SkyNet-Mock: true") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("新建重写 / Mock 规则") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("规则名称") },
+                    placeholder = { Text("例如: Mock 天气接口") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = urlPattern,
+                    onValueChange = { urlPattern = it },
+                    label = { Text("URL 匹配子串 / 模式") },
+                    placeholder = { Text("api.example.com/v1/config") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text("HTTP 方法", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("" to "任意", "GET" to "GET", "POST" to "POST", "PUT" to "PUT", "DELETE" to "DELETE")
+                        .forEach { (value, label) ->
+                            FilterChip(
+                                selected = method == value,
+                                onClick = { method = value },
+                                label = { Text(label) }
+                            )
+                        }
+                }
+
+                Text("动作类型", style = MaterialTheme.typography.labelMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = actionType == "map_local",
+                        onClick = { actionType = "map_local" },
+                        label = { Text("Map Local (本地 Mock)") }
+                    )
+                    FilterChip(
+                        selected = actionType == "rewrite_headers",
+                        onClick = { actionType = "rewrite_headers" },
+                        label = { Text("Rewrite Headers") }
+                    )
+                }
+
+                if (actionType == "map_local") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = mockStatus,
+                            onValueChange = { mockStatus = it.filter { ch -> ch.isDigit() } },
+                            label = { Text("状态码") },
+                            singleLine = true,
+                            modifier = Modifier.width(100.dp)
+                        )
+                        OutlinedTextField(
+                            value = mockContentType,
+                            onValueChange = { mockContentType = it },
+                            label = { Text("Content-Type") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = mockBody,
+                        onValueChange = { mockBody = it },
+                        label = { Text("Mock 响应体 (Body)") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = addResHeadersText,
+                        onValueChange = { addResHeadersText = it },
+                        label = { Text("附加响应头 (可选, Key: Value)") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = addReqHeadersText,
+                        onValueChange = { addReqHeadersText = it },
+                        label = { Text("添加/覆盖请求头 (Key: Value 每行一条)") },
+                        placeholder = { Text("X-Debug: 1") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = addResHeadersText,
+                        onValueChange = { addResHeadersText = it },
+                        label = { Text("添加/覆盖响应头 (Key: Value 每行一条)") },
+                        placeholder = { Text("Access-Control-Allow-Origin: *") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val reqHeaders = parseHeaderLines(addReqHeadersText)
+                    val resHeaders = parseHeaderLines(addResHeadersText)
+                    onConfirm(
+                        CreateRewriteRuleRequest(
+                            name = name.trim().ifBlank { urlPattern.trim() },
+                            enabled = true,
+                            urlPattern = urlPattern.trim(),
+                            method = method,
+                            actionType = actionType,
+                            addReqHeaders = if (actionType == "rewrite_headers") reqHeaders else emptyList(),
+                            addResHeaders = resHeaders,
+                            mockStatus = mockStatus.toIntOrNull() ?: 200,
+                            mockContentType = mockContentType.trim().ifBlank { "application/json" },
+                            mockBody = mockBody
+                        )
+                    )
+                },
+                enabled = urlPattern.isNotBlank()
+            ) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
+}
+
+@Composable
+private fun CreateBreakpointRuleDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (CreateBreakpointRuleRequest) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var urlPattern by remember { mutableStateOf("") }
+    var method by remember { mutableStateOf("") }
+    var phase by remember { mutableStateOf("request") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("新建断点规则") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("断点名称") },
+                    placeholder = { Text("例如: 拦截登录请求") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = urlPattern,
+                    onValueChange = { urlPattern = it },
+                    label = { Text("URL 匹配子串 / 模式") },
+                    placeholder = { Text("/api/login") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text("HTTP 方法", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("" to "任意", "GET" to "GET", "POST" to "POST", "PUT" to "PUT", "DELETE" to "DELETE")
+                        .forEach { (value, label) ->
+                            FilterChip(
+                                selected = method == value,
+                                onClick = { method = value },
+                                label = { Text(label) }
+                            )
+                        }
+                }
+
+                Text("拦截时机 (Phase)", style = MaterialTheme.typography.labelMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        "request" to "请求前",
+                        "response" to "响应后",
+                        "both" to "双向"
+                    ).forEach { (value, label) ->
+                        FilterChip(
+                            selected = phase == value,
+                            onClick = { phase = value },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onConfirm(
+                        CreateBreakpointRuleRequest(
+                            name = name.trim().ifBlank { urlPattern.trim() },
+                            enabled = true,
+                            urlPattern = urlPattern.trim(),
+                            method = method,
+                            phase = phase
+                        )
+                    )
+                },
+                enabled = urlPattern.isNotBlank()
+            ) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
+}
+
+private fun parseHeaderLines(raw: String): List<List<String>> {
+    return raw.lines()
+        .map { it.trim() }
+        .filter { it.contains(":") }
+        .map { line ->
+            val idx = line.indexOf(":")
+            listOf(line.substring(0, idx).trim(), line.substring(idx + 1).trim())
+        }
+}

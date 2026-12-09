@@ -1,0 +1,635 @@
+use std::collections::VecDeque;
+use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use serde::Serialize;
+use serde_json::{json, Value};
+use time::OffsetDateTime;
+
+use crate::config::DAEMON_VERSION;
+
+pub const MAX_FLOWS: usize = 2000;
+pub const MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_WS_FRAMES_PER_FLOW: usize = 500;
+pub const MAX_WS_FRAME_PREVIEW_BYTES: usize = 64 * 1024; // 64 KiB
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WsFrame {
+    pub id: u64,
+    pub direction: String, // "send" | "recv"
+    pub opcode: String,    // "text" | "binary" | "ping" | "pong" | "close" | "continuation"
+    pub payload_text: String,
+    pub size: usize,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowSummary {
+    pub id: u64,
+    pub uid: Option<u32>,
+    pub method: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub url: String,
+    pub protocol: String,
+    pub status: u16,
+    pub content_type: String,
+    pub req_size: usize,
+    pub res_size: usize,
+    pub duration_ms: u64,
+    pub timestamp_ms: i64,
+    pub error: Option<String>,
+    pub rewritten: bool,
+    pub matched_rule: Option<String>,
+    pub ws_frame_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowDetail {
+    pub id: u64,
+    pub uid: Option<u32>,
+    pub method: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub url: String,
+    pub protocol: String,
+    pub status: u16,
+    pub content_type: String,
+    pub req_size: usize,
+    pub res_size: usize,
+    pub duration_ms: u64,
+    pub timestamp_ms: i64,
+    pub remote_addr: String,
+    pub req_headers: Vec<(String, String)>,
+    pub res_headers: Vec<(String, String)>,
+    pub req_body_base64: String,
+    pub res_body_base64: String,
+    pub req_body_text: String,
+    pub res_body_text: String,
+    pub req_is_binary: bool,
+    pub res_is_binary: bool,
+    pub error: Option<String>,
+    pub rewritten: bool,
+    pub matched_rule: Option<String>,
+    pub ws_frames: Vec<WsFrame>,
+}
+
+impl FlowDetail {
+    pub fn summary(&self) -> FlowSummary {
+        FlowSummary {
+            id: self.id,
+            uid: self.uid,
+            method: self.method.clone(),
+            scheme: self.scheme.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            path: self.path.clone(),
+            url: self.url.clone(),
+            protocol: self.protocol.clone(),
+            status: self.status,
+            content_type: self.content_type.clone(),
+            req_size: self.req_size,
+            res_size: self.res_size,
+            duration_ms: self.duration_ms,
+            timestamp_ms: self.timestamp_ms,
+            error: self.error.clone(),
+            rewritten: self.rewritten,
+            matched_rule: self.matched_rule.clone(),
+            ws_frame_count: self.ws_frames.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FlowFilter {
+    pub since_id: u64,
+    pub limit: usize,
+    pub q: Option<String>,
+    pub method: Option<String>,
+    pub status_group: Option<String>,
+    pub uid: Option<u32>,
+}
+
+pub struct NewFlow {
+    pub uid: Option<u32>,
+    pub method: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub url: String,
+    pub protocol: String,
+    pub status: u16,
+    pub remote_addr: String,
+    pub req_headers: Vec<(String, String)>,
+    pub res_headers: Vec<(String, String)>,
+    pub req_body: Vec<u8>,
+    pub res_body: Vec<u8>,
+    pub req_size: usize,
+    pub res_size: usize,
+    pub duration_ms: u64,
+    pub timestamp_ms: i64,
+    pub error: Option<String>,
+    pub rewritten: bool,
+    pub matched_rule: Option<String>,
+}
+
+pub struct FlowStore {
+    next_id: AtomicU64,
+    max_flows: usize,
+    flows: RwLock<VecDeque<FlowDetail>>,
+}
+
+impl FlowStore {
+    pub fn new(max_flows: usize) -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            max_flows: max_flows.max(1),
+            flows: RwLock::new(VecDeque::with_capacity(max_flows.min(2048))),
+        }
+    }
+
+    pub fn insert(&self, input: NewFlow) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+
+        let content_type = find_header(&input.res_headers, "content-type")
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let req_ct = find_header(&input.req_headers, "content-type").unwrap_or_default();
+        let req_ce = find_header(&input.req_headers, "content-encoding");
+        let res_ce = find_header(&input.res_headers, "content-encoding");
+
+        let req_capped = cap_slice(&input.req_body, MAX_BODY_BYTES);
+        let res_capped = cap_slice(&input.res_body, MAX_BODY_BYTES);
+
+        let (req_body_text, req_is_binary) = decode_body_for_display(req_capped, req_ce, req_ct);
+        let (res_body_text, res_is_binary) =
+            decode_body_for_display(res_capped, res_ce, &content_type);
+
+        let detail = FlowDetail {
+            id,
+            uid: input.uid,
+            method: input.method,
+            scheme: input.scheme,
+            host: input.host,
+            port: input.port,
+            path: input.path,
+            url: input.url,
+            protocol: input.protocol,
+            status: input.status,
+            content_type,
+            req_size: input.req_size,
+            res_size: input.res_size,
+            duration_ms: input.duration_ms,
+            timestamp_ms: input.timestamp_ms,
+            remote_addr: input.remote_addr,
+            req_headers: input.req_headers,
+            res_headers: input.res_headers,
+            req_body_base64: BASE64_STANDARD.encode(req_capped),
+            res_body_base64: BASE64_STANDARD.encode(res_capped),
+            req_body_text,
+            res_body_text,
+            req_is_binary,
+            res_is_binary,
+            error: input.error,
+            rewritten: input.rewritten,
+            matched_rule: input.matched_rule,
+            ws_frames: Vec::new(),
+        };
+
+        let mut guard = self.flows.write().unwrap();
+        if guard.len() >= self.max_flows {
+            guard.pop_front();
+        }
+        guard.push_back(detail);
+        id
+    }
+
+    pub fn append_ws_frame(&self, flow_id: u64, mut frame: WsFrame) {
+        let mut guard = self.flows.write().unwrap();
+        if let Some(flow) = guard.iter_mut().rev().find(|f| f.id == flow_id) {
+            if flow.ws_frames.len() >= MAX_WS_FRAMES_PER_FLOW {
+                return;
+            }
+            if frame.id == 0 {
+                frame.id = flow.ws_frames.len() as u64 + 1;
+            }
+            flow.ws_frames.push(frame);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.flows.read().unwrap().len()
+    }
+
+    pub fn clear(&self) -> usize {
+        let mut guard = self.flows.write().unwrap();
+        let count = guard.len();
+        guard.clear();
+        count
+    }
+
+    pub fn get(&self, id: u64) -> Option<FlowDetail> {
+        let guard = self.flows.read().unwrap();
+        guard.iter().find(|f| f.id == id).cloned()
+    }
+
+    pub fn query(&self, filter: &FlowFilter) -> (Vec<FlowSummary>, usize) {
+        let limit = if filter.limit == 0 {
+            200
+        } else {
+            filter.limit.min(1000)
+        };
+        let q_lower = filter
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let method_upper = filter
+            .method
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        let status_group = filter
+            .status_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let guard = self.flows.read().unwrap();
+
+        let matches = |f: &&FlowDetail| -> bool {
+            if f.id <= filter.since_id {
+                return false;
+            }
+            if let Some(uid) = filter.uid {
+                if f.uid != Some(uid) {
+                    return false;
+                }
+            }
+            if let Some(ref m) = method_upper {
+                if !f.method.eq_ignore_ascii_case(m) {
+                    return false;
+                }
+            }
+            if let Some(ref sg) = status_group {
+                let ok = match sg.as_str() {
+                    "2xx" => (200..300).contains(&f.status),
+                    "3xx" => (300..400).contains(&f.status),
+                    "4xx" => (400..500).contains(&f.status),
+                    "5xx" => (500..600).contains(&f.status),
+                    "err" => f.error.is_some() || f.status == 0,
+                    _ => true,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            if let Some(ref q) = q_lower {
+                if !f.url.to_ascii_lowercase().contains(q)
+                    && !f.host.to_ascii_lowercase().contains(q)
+                    && !f.path.to_ascii_lowercase().contains(q)
+                {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let mut matched: Vec<FlowSummary> = if filter.since_id == 0 {
+            guard
+                .iter()
+                .rev()
+                .filter(matches)
+                .map(FlowDetail::summary)
+                .collect()
+        } else {
+            guard
+                .iter()
+                .filter(matches)
+                .map(FlowDetail::summary)
+                .collect()
+        };
+
+        let total = matched.len();
+        matched.truncate(limit);
+        (matched, total)
+    }
+
+    /// Export all stored flows as a standard HAR 1.2 JSON object.
+    pub fn export_har(&self) -> Value {
+        let guard = self.flows.read().unwrap();
+        let entries: Vec<Value> = guard.iter().map(flow_to_har_entry).collect();
+
+        json!({
+            "log": {
+                "version": "1.2",
+                "creator": {
+                    "name": "SkyNet",
+                    "version": DAEMON_VERSION
+                },
+                "entries": entries
+            }
+        })
+    }
+}
+
+fn flow_to_har_entry(f: &FlowDetail) -> Value {
+    let started = format_timestamp_ms(f.timestamp_ms);
+    let req_headers_har: Vec<Value> = f
+        .req_headers
+        .iter()
+        .map(|(k, v)| json!({ "name": k, "value": v }))
+        .collect();
+    let res_headers_har: Vec<Value> = f
+        .res_headers
+        .iter()
+        .map(|(k, v)| json!({ "name": k, "value": v }))
+        .collect();
+
+    let query_string = parse_query_params(&f.path);
+    let req_mime = find_header(&f.req_headers, "content-type")
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    let mut request_obj = json!({
+        "method": f.method,
+        "url": f.url,
+        "httpVersion": f.protocol,
+        "cookies": [],
+        "headers": req_headers_har,
+        "queryString": query_string,
+        "headersSize": -1,
+        "bodySize": f.req_size as i64
+    });
+
+    if f.req_size > 0 {
+        let post_text = if f.req_is_binary {
+            f.req_body_base64.clone()
+        } else {
+            f.req_body_text.clone()
+        };
+        request_obj["postData"] = json!({
+            "mimeType": req_mime,
+            "text": post_text
+        });
+    }
+
+    let mut content_obj = json!({
+        "size": f.res_size,
+        "mimeType": if f.content_type.is_empty() { "application/octet-stream" } else { &f.content_type }
+    });
+    if f.res_is_binary {
+        content_obj["text"] = json!(f.res_body_base64);
+        content_obj["encoding"] = json!("base64");
+    } else {
+        content_obj["text"] = json!(f.res_body_text);
+    }
+
+    let redirect_url = find_header(&f.res_headers, "location").unwrap_or("");
+
+    let response_obj = json!({
+        "status": f.status,
+        "statusText": status_reason(f.status),
+        "httpVersion": f.protocol,
+        "cookies": [],
+        "headers": res_headers_har,
+        "content": content_obj,
+        "redirectURL": redirect_url,
+        "headersSize": -1,
+        "bodySize": f.res_size as i64
+    });
+
+    json!({
+        "startedDateTime": started,
+        "time": f.duration_ms,
+        "request": request_obj,
+        "response": response_obj,
+        "cache": {},
+        "timings": {
+            "send": 0,
+            "wait": f.duration_ms,
+            "receive": 0
+        },
+        "serverIPAddress": f.remote_addr.split(':').next().unwrap_or("")
+    })
+}
+
+fn parse_query_params(path: &str) -> Vec<Value> {
+    let Some((_, qs)) = path.split_once('?') else {
+        return Vec::new();
+    };
+    qs.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => json!({ "name": k, "value": v }),
+            None => json!({ "name": pair, "value": "" }),
+        })
+        .collect()
+}
+
+fn format_timestamp_ms(ms: i64) -> String {
+    let nanos = (ms as i128) * 1_000_000;
+    OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()
+        .and_then(|dt| dt.format(&time::format_description::well_known::Rfc3339).ok())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+}
+
+fn status_reason(status: u16) -> &'static str {
+    http::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("")
+}
+
+pub fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn cap_slice(data: &[u8], max_len: usize) -> &[u8] {
+    if data.len() > max_len {
+        &data[..max_len]
+    } else {
+        data
+    }
+}
+
+/// Decompress gzip/deflate/br body (capped at MAX_BODY_BYTES) and determine whether it is text or binary.
+pub fn decode_body_for_display(
+    raw: &[u8],
+    content_encoding: Option<&str>,
+    content_type: &str,
+) -> (String, bool) {
+    if raw.is_empty() {
+        return (String::new(), false);
+    }
+
+    let decoded_owned: Option<Vec<u8>> = content_encoding.and_then(|ce| {
+        let enc = ce.trim().to_ascii_lowercase();
+        if enc.contains("gzip") {
+            decompress_limited(GzDecoder::new(raw), MAX_BODY_BYTES)
+        } else if enc.contains("br") {
+            decompress_limited(brotli::Decompressor::new(raw, 4096), MAX_BODY_BYTES)
+        } else if enc.contains("deflate") {
+            decompress_limited(ZlibDecoder::new(raw), MAX_BODY_BYTES)
+                .or_else(|| decompress_limited(DeflateDecoder::new(raw), MAX_BODY_BYTES))
+        } else {
+            None
+        }
+    });
+
+    let bytes = decoded_owned.as_deref().unwrap_or(raw);
+
+    if is_binary_content_type(content_type) {
+        return (String::new(), true);
+    }
+
+    if bytes.contains(&0) {
+        return (String::new(), true);
+    }
+
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_string(), false),
+        Err(_) => (String::new(), true),
+    }
+}
+
+fn decompress_limited<R: Read>(reader: R, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut limited = reader.take(max_bytes as u64);
+    limited.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn is_binary_content_type(ct: &str) -> bool {
+    let lower = ct.to_ascii_lowercase();
+    lower.starts_with("image/")
+        || lower.starts_with("audio/")
+        || lower.starts_with("video/")
+        || lower.starts_with("font/")
+        || lower.contains("application/octet-stream")
+        || lower.contains("application/pdf")
+        || lower.contains("application/zip")
+        || lower.contains("application/gzip")
+        || lower.contains("application/protobuf")
+        || lower.contains("application/grpc")
+}
+
+pub fn now_timestamp_ms() -> i64 {
+    let now = OffsetDateTime::now_utc();
+    (now.unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn test_flow_store_ring_filter_and_har() {
+        let store = FlowStore::new(3);
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"{\"hello\":\"world\"}").unwrap();
+        let gz_bytes = gz.finish().unwrap();
+
+        let id1 = store.insert(NewFlow {
+            uid: Some(10234),
+            method: "POST".into(),
+            scheme: "https".into(),
+            host: "api.example.com".into(),
+            port: 443,
+            path: "/v1/items?foo=bar".into(),
+            url: "https://api.example.com/v1/items?foo=bar".into(),
+            protocol: "HTTP/1.1".into(),
+            status: 200,
+            remote_addr: "93.184.216.34:443".into(),
+            req_headers: vec![("content-type".into(), "application/json".into())],
+            res_headers: vec![
+                ("content-type".into(), "application/json; charset=utf-8".into()),
+                ("content-encoding".into(), "gzip".into()),
+            ],
+            req_body: b"{\"name\":\"test\"}".to_vec(),
+            res_body: gz_bytes,
+            req_size: 15,
+            res_size: 38,
+            duration_ms: 42,
+            timestamp_ms: 1733754800000,
+            error: None,
+            rewritten: false,
+            matched_rule: None,
+        });
+
+        let detail = store.get(id1).unwrap();
+        assert_eq!(detail.res_body_text, "{\"hello\":\"world\"}");
+        assert!(!detail.res_is_binary);
+        assert_eq!(detail.content_type, "application/json");
+
+        // Insert 3 more to trigger ring buffer eviction (max 3)
+        for i in 0..3 {
+            store.insert(NewFlow {
+                uid: Some(10000 + i),
+                method: "GET".into(),
+                scheme: "http".into(),
+                host: "test.local".into(),
+                port: 80,
+                path: format!("/p/{i}"),
+                url: format!("http://test.local/p/{i}"),
+                protocol: "HTTP/1.1".into(),
+                status: if i == 2 { 500 } else { 200 },
+                remote_addr: "127.0.0.1:80".into(),
+                req_headers: vec![],
+                res_headers: vec![],
+                req_body: vec![],
+                res_body: b"ok".to_vec(),
+                req_size: 0,
+                res_size: 2,
+                duration_ms: 5,
+                timestamp_ms: 1733754801000 + i as i64,
+                error: None,
+                rewritten: false,
+                matched_rule: None,
+            });
+        }
+
+        assert_eq!(store.len(), 3);
+        assert!(store.get(id1).is_none());
+
+        let (list_5xx, total) = store.query(&FlowFilter {
+            status_group: Some("5xx".into()),
+            ..Default::default()
+        });
+        assert_eq!(total, 1);
+        assert_eq!(list_5xx[0].status, 500);
+
+        let har = store.export_har();
+        assert_eq!(har["log"]["version"], "1.2");
+        assert_eq!(har["log"]["creator"]["name"], "SkyNet");
+        assert_eq!(har["log"]["entries"].as_array().unwrap().len(), 3);
+
+        assert_eq!(store.clear(), 3);
+        assert_eq!(store.len(), 0);
+    }
+}

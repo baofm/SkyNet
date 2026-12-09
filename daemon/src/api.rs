@@ -1,0 +1,1267 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use bytes::Bytes;
+use http::{Method, Uri};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::net::TcpListener;
+
+use crate::breakpoint::{
+    BreakpointResolution, BreakpointRule, PendingBreakpoint, UpsertBreakpointRuleRequest,
+};
+use crate::config::{default_custom_ports, CaptureConfig, CaptureMode, PortMode, DAEMON_VERSION};
+use crate::proxy::send_upstream_request;
+use crate::rules::{RewriteRule, UpsertRewriteRuleRequest};
+use crate::state::AppState;
+use crate::store::{decode_body_for_display, find_header, FlowFilter, FlowSummary, MAX_BODY_BYTES};
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/capture/start", post(capture_start))
+        .route("/api/capture/stop", post(capture_stop))
+        .route("/api/flows", get(list_flows).delete(clear_flows))
+        .route("/api/flows/export/har", get(export_har))
+        .route("/api/flows/{id}", get(get_flow_detail))
+        .route("/api/ca/info", get(ca_info))
+        .route("/api/ca/regenerate", post(ca_regenerate))
+        .route("/api/replay", post(replay_request))
+        .route(
+            "/api/rules/rewrite",
+            get(list_rewrite_rules).post(upsert_rewrite_rule),
+        )
+        .route("/api/rules/rewrite/{id}/toggle", post(toggle_rewrite_rule))
+        .route("/api/rules/rewrite/{id}", delete(delete_rewrite_rule))
+        .route(
+            "/api/breakpoints/rules",
+            get(list_breakpoint_rules).post(upsert_breakpoint_rule),
+        )
+        .route(
+            "/api/breakpoints/rules/{id}/toggle",
+            post(toggle_breakpoint_rule),
+        )
+        .route(
+            "/api/breakpoints/rules/{id}",
+            delete(delete_breakpoint_rule),
+        )
+        .route("/api/breakpoints/pending", get(list_pending_breakpoints))
+        .route(
+            "/api/breakpoints/pending/{id}/resolve",
+            post(resolve_breakpoint),
+        )
+        .with_state(state)
+}
+
+pub async fn run_api_server(state: Arc<AppState>) -> Result<()> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], state.api_port));
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind API server on {addr}"))?;
+
+    tracing::info!("Control API listening on http://{addr}");
+    axum::serve(listener, build_router(state))
+        .await
+        .context("Control API server exited with error")
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    version: &'static str,
+    capturing: bool,
+    proxy_port: u16,
+    api_port: u16,
+    flow_count: usize,
+    mode: CaptureMode,
+    target_uids: Vec<u32>,
+    port_mode: PortMode,
+    custom_ports: Vec<u16>,
+    pending_breakpoints: usize,
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    let cfg = state.capture.read().unwrap().clone();
+    Json(HealthResponse {
+        status: "ok",
+        version: DAEMON_VERSION,
+        capturing: cfg.capturing,
+        proxy_port: state.proxy_port,
+        api_port: state.api_port,
+        flow_count: state.store.len(),
+        mode: cfg.mode,
+        target_uids: cfg.target_uids,
+        port_mode: cfg.port_mode,
+        custom_ports: cfg.custom_ports,
+        pending_breakpoints: state.breakpoints.pending_count(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct CaptureStartRequest {
+    #[serde(default)]
+    mode: CaptureMode,
+    #[serde(default)]
+    target_uids: Vec<u32>,
+    #[serde(default)]
+    bypass_hosts: Vec<String>,
+    #[serde(default = "default_true")]
+    block_quic: bool,
+    #[serde(default)]
+    port_mode: PortMode,
+    #[serde(default = "default_custom_ports")]
+    custom_ports: Vec<u16>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+struct CaptureStartResponse {
+    ok: bool,
+    capturing: bool,
+    iptables_applied: bool,
+    message: String,
+}
+
+async fn capture_start(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CaptureStartRequest>,
+) -> Json<CaptureStartResponse> {
+    let new_cfg = CaptureConfig {
+        capturing: true,
+        mode: req.mode,
+        target_uids: req.target_uids,
+        bypass_hosts: req.bypass_hosts,
+        block_quic: req.block_quic,
+        port_mode: req.port_mode,
+        custom_ports: req.custom_ports,
+    };
+
+    let (iptables_applied, ok, message) = match state.iptables.apply(&new_cfg) {
+        Ok(applied) => (applied, true, "Capture started".to_string()),
+        Err(err) => {
+            tracing::error!("Failed to apply iptables rules: {err:#}");
+            (
+                false,
+                false,
+                format!("Capture enabled, but iptables setup failed: {err}"),
+            )
+        }
+    };
+
+    {
+        let mut guard = state.capture.write().unwrap();
+        *guard = new_cfg;
+    }
+
+    Json(CaptureStartResponse {
+        ok,
+        capturing: true,
+        iptables_applied,
+        message,
+    })
+}
+
+#[derive(Serialize)]
+struct CaptureStopResponse {
+    ok: bool,
+    capturing: bool,
+    iptables_cleaned: bool,
+    message: String,
+}
+
+async fn capture_stop(State(state): State<Arc<AppState>>) -> Json<CaptureStopResponse> {
+    {
+        let mut guard = state.capture.write().unwrap();
+        guard.capturing = false;
+    }
+
+    let (iptables_cleaned, ok, message) = match state.iptables.cleanup() {
+        Ok(cleaned) => (cleaned, true, "Capture stopped".to_string()),
+        Err(err) => {
+            tracing::error!("Failed to clean iptables rules: {err:#}");
+            (false, false, format!("Capture stopped, iptables cleanup error: {err}"))
+        }
+    };
+
+    Json(CaptureStopResponse {
+        ok,
+        capturing: false,
+        iptables_cleaned,
+        message,
+    })
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct FlowsQuery {
+    since_id: Option<String>,
+    limit: Option<String>,
+    q: Option<String>,
+    method: Option<String>,
+    status_group: Option<String>,
+    uid: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FlowsListResponse {
+    flows: Vec<FlowSummary>,
+    total: usize,
+}
+
+async fn list_flows(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FlowsQuery>,
+) -> Json<FlowsListResponse> {
+    let filter = FlowFilter {
+        since_id: q
+            .since_id
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0),
+        limit: q
+            .limit
+            .as_deref()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(200),
+        q: q.q,
+        method: q.method,
+        status_group: q.status_group,
+        uid: q
+            .uid
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u32>().ok()),
+    };
+
+    let (flows, total) = state.store.query(&filter);
+    Json(FlowsListResponse { flows, total })
+}
+
+async fn get_flow_detail(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Response {
+    match state.store.get(id) {
+        Some(detail) => Json(detail).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Flow {id} not found") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn clear_flows(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let cleared = state.store.clear();
+    Json(json!({ "ok": true, "cleared": cleared }))
+}
+
+async fn export_har(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(state.store.export_har())
+}
+
+async fn ca_info(State(state): State<Arc<AppState>>) -> Json<crate::ca::CaInfo> {
+    Json(state.ca.info())
+}
+
+async fn ca_regenerate(State(state): State<Arc<AppState>>) -> Response {
+    match state.ca.regenerate() {
+        Ok(info) => Json(info).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to regenerate CA: {err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplayRequest {
+    method: String,
+    url: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    body_base64: String,
+}
+
+#[derive(Serialize)]
+struct ReplayResponse {
+    ok: bool,
+    status: u16,
+    duration_ms: u64,
+    res_headers: Vec<(String, String)>,
+    res_body_text: String,
+    res_body_base64: String,
+    error: Option<String>,
+}
+
+async fn replay_request(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ReplayRequest>,
+) -> Json<ReplayResponse> {
+    let method = match req.method.trim().to_ascii_uppercase().parse::<Method>() {
+        Ok(m) => m,
+        Err(err) => {
+            return Json(ReplayResponse {
+                ok: false,
+                status: 0,
+                duration_ms: 0,
+                res_headers: vec![],
+                res_body_text: String::new(),
+                res_body_base64: String::new(),
+                error: Some(format!("Invalid HTTP method: {err}")),
+            });
+        }
+    };
+
+    let uri = match req.url.trim().parse::<Uri>() {
+        Ok(u) => u,
+        Err(err) => {
+            return Json(ReplayResponse {
+                ok: false,
+                status: 0,
+                duration_ms: 0,
+                res_headers: vec![],
+                res_body_text: String::new(),
+                res_body_base64: String::new(),
+                error: Some(format!("Invalid URL: {err}")),
+            });
+        }
+    };
+
+    let scheme = uri.scheme_str().unwrap_or("http");
+    let Some(host) = uri.host() else {
+        return Json(ReplayResponse {
+            ok: false,
+            status: 0,
+            duration_ms: 0,
+            res_headers: vec![],
+            res_body_text: String::new(),
+            res_body_base64: String::new(),
+            error: Some("URL is missing host".to_string()),
+        });
+    };
+    let port = uri
+        .port_u16()
+        .unwrap_or_else(|| if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 });
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+
+    let body_bytes = if req.body_base64.trim().is_empty() {
+        Bytes::new()
+    } else {
+        match BASE64_STANDARD.decode(req.body_base64.trim()) {
+            Ok(b) => Bytes::from(b),
+            Err(err) => {
+                return Json(ReplayResponse {
+                    ok: false,
+                    status: 0,
+                    duration_ms: 0,
+                    res_headers: vec![],
+                    res_body_text: String::new(),
+                    res_body_base64: String::new(),
+                    error: Some(format!("Invalid body_base64: {err}")),
+                });
+            }
+        }
+    };
+
+    match send_upstream_request(
+        Arc::clone(&state.upstream_tls),
+        scheme,
+        host,
+        port,
+        None,
+        method,
+        path_and_query,
+        &req.headers,
+        body_bytes,
+    )
+    .await
+    {
+        Ok(up) => {
+            let capped = if up.body.len() > MAX_BODY_BYTES {
+                &up.body[..MAX_BODY_BYTES]
+            } else {
+                &up.body[..]
+            };
+            let ct = find_header(&up.headers, "content-type").unwrap_or_default();
+            let ce = find_header(&up.headers, "content-encoding");
+            let (res_body_text, _) = decode_body_for_display(capped, ce, ct);
+            let res_body_base64 = BASE64_STANDARD.encode(capped);
+
+            Json(ReplayResponse {
+                ok: true,
+                status: up.status.as_u16(),
+                duration_ms: up.duration_ms,
+                res_headers: up.headers,
+                res_body_text,
+                res_body_base64,
+                error: None,
+            })
+        }
+        Err(err) => Json(ReplayResponse {
+            ok: false,
+            status: 0,
+            duration_ms: 0,
+            res_headers: vec![],
+            res_body_text: String::new(),
+            res_body_base64: String::new(),
+            error: Some(format!("{err:#}")),
+        }),
+    }
+}
+
+#[derive(Serialize)]
+struct RewriteRulesListResponse {
+    rules: Vec<RewriteRule>,
+}
+
+async fn list_rewrite_rules(State(state): State<Arc<AppState>>) -> Json<RewriteRulesListResponse> {
+    Json(RewriteRulesListResponse {
+        rules: state.rules.list(),
+    })
+}
+
+async fn upsert_rewrite_rule(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpsertRewriteRuleRequest>,
+) -> Response {
+    match state.rules.upsert(req) {
+        Ok(rule) => Json(rule).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to save rewrite rule: {err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn toggle_rewrite_rule(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Response {
+    match state.rules.toggle(id) {
+        Ok(Some(rule)) => Json(rule).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Rewrite rule {id} not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to toggle rewrite rule: {err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_rewrite_rule(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Response {
+    match state.rules.delete(id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("Rewrite rule {id} not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Failed to delete rewrite rule: {err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Serialize)]
+struct BreakpointRulesListResponse {
+    rules: Vec<BreakpointRule>,
+}
+
+async fn list_breakpoint_rules(
+    State(state): State<Arc<AppState>>,
+) -> Json<BreakpointRulesListResponse> {
+    Json(BreakpointRulesListResponse {
+        rules: state.breakpoints.list_rules(),
+    })
+}
+
+async fn upsert_breakpoint_rule(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpsertBreakpointRuleRequest>,
+) -> Response {
+    match state.breakpoints.upsert_rule(req) {
+        Ok(rule) => Json(rule).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to save breakpoint rule: {err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn toggle_breakpoint_rule(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Response {
+    match state.breakpoints.toggle_rule(id) {
+        Ok(Some(rule)) => Json(rule).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Breakpoint rule {id} not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to toggle breakpoint rule: {err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_breakpoint_rule(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Response {
+    match state.breakpoints.delete_rule(id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("Breakpoint rule {id} not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Failed to delete breakpoint rule: {err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Serialize)]
+struct PendingBreakpointsResponse {
+    pending: Vec<PendingBreakpoint>,
+}
+
+async fn list_pending_breakpoints(
+    State(state): State<Arc<AppState>>,
+) -> Json<PendingBreakpointsResponse> {
+    Json(PendingBreakpointsResponse {
+        pending: state.breakpoints.list_pending(),
+    })
+}
+
+async fn resolve_breakpoint(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(res): Json<BreakpointResolution>,
+) -> Response {
+    if state.breakpoints.resolve(id, res) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("Pending breakpoint {id} not found") })),
+        )
+            .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use crate::ca::CaManager;
+    use crate::iptables::IptablesManager;
+    use crate::store::NewFlow;
+
+    fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = CaManager::load_or_create(dir.path()).unwrap();
+        let ipt = IptablesManager::new(false, 18080, 18081);
+        let state = AppState::new(18080, 18081, dir.path(), ca, ipt);
+        (dir, state)
+    }
+
+    async fn json_body(resp: Response) -> serde_json::Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_api_endpoints_contract() {
+        let (_dir, state) = test_state();
+        let app = build_router(Arc::clone(&state));
+
+        // 1. GET /api/health
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["capturing"], false);
+        assert_eq!(v["proxy_port"], 18080);
+        assert_eq!(v["api_port"], 18081);
+
+        // 2. POST /api/capture/start
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/capture/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"mode":"whitelist","target_uids":[10234],"bypass_hosts":["*.icbc.com.cn"],"block_quic":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["capturing"], true);
+
+        // 3. Insert a flow and query /api/flows, /api/flows/{id}, /api/flows/export/har
+        let id = state.store.insert(NewFlow {
+            uid: Some(10234),
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "api.example.com".into(),
+            port: 443,
+            path: "/v1/ping".into(),
+            url: "https://api.example.com/v1/ping".into(),
+            protocol: "HTTP/1.1".into(),
+            status: 200,
+            remote_addr: "93.184.216.34:443".into(),
+            req_headers: vec![],
+            res_headers: vec![("content-type".into(), "application/json".into())],
+            req_body: vec![],
+            res_body: b"{\"pong\":true}".to_vec(),
+            req_size: 0,
+            res_size: 13,
+            duration_ms: 12,
+            timestamp_ms: 1733754800000,
+            error: None,
+            rewritten: false,
+            matched_rule: None,
+        });
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/flows?since_id=0&limit=50&q=ping&method=GET&status_group=2xx&uid=10234")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v = json_body(resp).await;
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["flows"][0]["id"], id);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/flows/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v = json_body(resp).await;
+        assert_eq!(v["res_body_text"], "{\"pong\":true}");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/flows/export/har")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let v = json_body(resp).await;
+        assert_eq!(v["log"]["version"], "1.2");
+        assert_eq!(v["log"]["entries"].as_array().unwrap().len(), 1);
+
+        // 4. GET /api/ca/info & POST /api/ca/regenerate
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/ca/info").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let ca1 = json_body(resp).await;
+        assert_eq!(ca1["exists"], true);
+
+        let resp = app
+            .clone()
+            .oneshot(Request::post("/api/ca/regenerate").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let ca2 = json_body(resp).await;
+        assert_ne!(ca1["sha256_fingerprint"], ca2["sha256_fingerprint"]);
+
+        // 5. DELETE /api/flows & POST /api/capture/stop
+        let resp = app
+            .clone()
+            .oneshot(Request::delete("/api/flows").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let v = json_body(resp).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["cleared"], 1);
+
+        let resp = app
+            .clone()
+            .oneshot(Request::post("/api/capture/stop").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let v = json_body(resp).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["capturing"], false);
+    }
+
+    #[tokio::test]
+    async fn test_replay_and_explicit_http_proxy_e2e() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start a tiny local mock HTTP upstream server
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = mock_listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"echo":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = CaManager::load_or_create(dir.path()).unwrap();
+        let ipt = IptablesManager::new(false, 0, 18081);
+        // Find a free port for proxy
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let state = AppState::new(proxy_port, 18081, dir.path(), ca, ipt);
+        state.capture.write().unwrap().capturing = true;
+
+        let proxy_state = Arc::clone(&state);
+        let proxy_task = tokio::spawn(async move {
+            let _ = crate::proxy::run_proxy_server(proxy_state).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // 1. Test POST /api/replay against local mock server
+        let app = build_router(Arc::clone(&state));
+        let replay_payload = serde_json::json!({
+            "method": "POST",
+            "url": format!("http://127.0.0.1:{}/test", mock_addr.port()),
+            "headers": [["x-test", "1"]],
+            "body_base64": BASE64_STANDARD.encode("hello")
+        });
+        let resp = app
+            .oneshot(
+                Request::post("/api/replay")
+                    .header("content-type", "application/json")
+                    .body(Body::from(replay_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["status"], 200);
+        assert_eq!(v["res_body_text"], r#"{"echo":"ok"}"#);
+
+        // 2. Test explicit HTTP proxy forwarding & flow capture
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .unwrap();
+        let req_str = format!(
+            "GET http://127.0.0.1:{}/via-proxy HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            mock_addr.port(),
+            mock_addr.port()
+        );
+        client.write_all(req_str.as_bytes()).await.unwrap();
+        let mut resp_buf = Vec::new();
+        client.read_to_end(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(resp_str.contains("200 OK"));
+        assert!(resp_str.contains(r#"{"echo":"ok"}"#));
+
+        // Verify flow was recorded in store
+        let (flows, total) = state.store.query(&FlowFilter::default());
+        assert_eq!(total, 1);
+        assert_eq!(flows[0].path, "/via-proxy");
+        assert_eq!(flows[0].status, 200);
+
+        proxy_task.abort();
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_map_local_and_headers_e2e() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Mock upstream that echoes back X-Injected-Req header
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            let (mut sock, _) = mock_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let has_injected = req_text.to_ascii_lowercase().contains("x-injected-req: skynet-v11");
+            let body = if has_injected {
+                r#"{"upstream":"saw-injected-header"}"#
+            } else {
+                r#"{"upstream":"missing-header"}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = CaManager::load_or_create(dir.path()).unwrap();
+        let ipt = IptablesManager::new(false, 0, 18081);
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let state = AppState::new(proxy_port, 18081, dir.path(), ca, ipt);
+        state.capture.write().unwrap().capturing = true;
+
+        let app = build_router(Arc::clone(&state));
+
+        // Create map_local rule via API
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/rules/rewrite")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Mock Local Rule",
+                            "enabled": true,
+                            "url_pattern": "/mock-endpoint",
+                            "method": "GET",
+                            "action_type": "map_local",
+                            "add_req_headers": [],
+                            "add_res_headers": [["X-SkyNet-Mock", "yes"]],
+                            "mock_status": 201,
+                            "mock_content_type": "application/json",
+                            "mock_body": "{\"mock\":true}"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rule1 = json_body(resp).await;
+        let rule1_id = rule1["id"].as_u64().unwrap();
+
+        // Create rewrite_headers rule via API
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/rules/rewrite")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Header Rewrite Rule",
+                            "enabled": true,
+                            "url_pattern": "/rewrite-endpoint",
+                            "method": "",
+                            "action_type": "rewrite_headers",
+                            "add_req_headers": [["X-Injected-Req", "skynet-v11"]],
+                            "add_res_headers": [["X-Injected-Res", "ok"]]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Verify persistence on disk
+        let reloaded = crate::rules::RuleManager::load_or_create(dir.path());
+        assert_eq!(reloaded.list().len(), 2);
+
+        let proxy_state = Arc::clone(&state);
+        let proxy_task = tokio::spawn(async move {
+            let _ = crate::proxy::run_proxy_server(proxy_state).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // 1. Request hitting map_local (never touches upstream!)
+        let mut c1 = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .unwrap();
+        let req1 = format!(
+            "GET http://127.0.0.1:{}/mock-endpoint HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            mock_addr.port(),
+            mock_addr.port()
+        );
+        c1.write_all(req1.as_bytes()).await.unwrap();
+        let mut buf1 = Vec::new();
+        c1.read_to_end(&mut buf1).await.unwrap();
+        let resp1 = String::from_utf8_lossy(&buf1);
+        assert!(resp1.contains("201 Created"), "resp1={resp1}");
+        assert!(resp1.to_ascii_lowercase().contains("x-skynet-mock: yes"), "resp1={resp1}");
+        assert!(resp1.contains("{\"mock\":true}"), "resp1={resp1}");
+
+        // 2. Request hitting rewrite_headers (reaches upstream with injected req header and returns injected res header)
+        let mut c2 = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .unwrap();
+        let req2 = format!(
+            "GET http://127.0.0.1:{}/rewrite-endpoint HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            mock_addr.port(),
+            mock_addr.port()
+        );
+        c2.write_all(req2.as_bytes()).await.unwrap();
+        let mut buf2 = Vec::new();
+        c2.read_to_end(&mut buf2).await.unwrap();
+        let resp2 = String::from_utf8_lossy(&buf2);
+        assert!(resp2.contains("200 OK"), "resp2={resp2}");
+        assert!(resp2.contains("saw-injected-header"), "resp2={resp2}");
+        assert!(resp2.to_ascii_lowercase().contains("x-injected-res: ok"), "resp2={resp2}");
+
+        // Verify flows recorded with rewritten=true and matched_rule
+        let (flows, total) = state.store.query(&FlowFilter::default());
+        assert_eq!(total, 2);
+        assert!(flows.iter().all(|f| f.rewritten));
+        assert!(flows.iter().any(|f| f.matched_rule.as_deref() == Some("Mock Local Rule")));
+        assert!(flows.iter().any(|f| f.matched_rule.as_deref() == Some("Header Rewrite Rule")));
+
+        // Toggle & Delete rule1 via API
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/rules/rewrite/{rule1_id}/toggle"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_body(resp).await["enabled"], false);
+
+        let resp = app
+            .oneshot(
+                Request::delete(format!("/api/rules/rewrite/{rule1_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_body(resp).await["ok"], true);
+
+        proxy_task.abort();
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_breakpoint_live_pause_modify_and_timeout_e2e() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Mock upstream that echoes request body
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            let (mut sock, _) = mock_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = if req_text.contains("edited-req-body") {
+                "upstream-orig-res"
+            } else {
+                "upstream-unexpected"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = CaManager::load_or_create(dir.path()).unwrap();
+        let ipt = IptablesManager::new(false, 0, 18081);
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let state = AppState::new(proxy_port, 18081, dir.path(), ca, ipt);
+        state.capture.write().unwrap().capturing = true;
+
+        // Verify timeout fail-safe returns None quickly when unresolved
+        let timed_out = state
+            .breakpoints
+            .pause(
+                "request",
+                "GET",
+                "http://example.com/timeout",
+                0,
+                vec![],
+                String::new(),
+                std::time::Duration::from_millis(30),
+            )
+            .await;
+        assert!(timed_out.is_none());
+        assert_eq!(state.breakpoints.pending_count(), 0);
+
+        let app = build_router(Arc::clone(&state));
+
+        // Add a "both" phase breakpoint rule for /bp-test
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/breakpoints/rules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Pause BP Test",
+                            "enabled": true,
+                            "url_pattern": "/bp-test",
+                            "method": "POST",
+                            "phase": "both"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let proxy_state = Arc::clone(&state);
+        let proxy_task = tokio::spawn(async move {
+            let _ = crate::proxy::run_proxy_server(proxy_state).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Spawn client request in background (it will pause at request phase, then response phase)
+        let client_task = tokio::spawn(async move {
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+                .await
+                .unwrap();
+            let body = "original-req-body";
+            let req_str = format!(
+                "POST http://127.0.0.1:{}/bp-test HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                mock_addr.port(),
+                mock_addr.port(),
+                body.len(),
+                body
+            );
+            client.write_all(req_str.as_bytes()).await.unwrap();
+            let mut resp_buf = Vec::new();
+            client.read_to_end(&mut resp_buf).await.unwrap();
+            String::from_utf8_lossy(&resp_buf).to_string()
+        });
+
+        // Wait for request-phase pending breakpoint
+        let req_bp_id = loop {
+            let pending = state.breakpoints.list_pending();
+            if let Some(p) = pending.first() {
+                assert_eq!(p.phase, "request");
+                assert_eq!(p.body_text, "original-req-body");
+                break p.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+
+        // Health endpoint reports pending_breakpoints == 1
+        let health_resp = app
+            .clone()
+            .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(json_body(health_resp).await["pending_breakpoints"], 1);
+
+        // Resolve request breakpoint with modified body
+        let resolve_resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/breakpoints/pending/{req_bp_id}/resolve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "action": "continue",
+                            "body_text": "edited-req-body"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_body(resolve_resp).await["ok"], true);
+
+        // Wait for response-phase pending breakpoint
+        let res_bp_id = loop {
+            let pending = state.breakpoints.list_pending();
+            if let Some(p) = pending.first() {
+                assert_eq!(p.phase, "response");
+                assert_eq!(p.status, 200);
+                assert_eq!(p.body_text, "upstream-orig-res");
+                break p.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+
+        // Resolve response breakpoint with modified status & body
+        let resolve_resp2 = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/breakpoints/pending/{res_bp_id}/resolve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "action": "continue",
+                            "status": 202,
+                            "body_text": "edited-res-body"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_body(resolve_resp2).await["ok"], true);
+
+        let client_resp = client_task.await.unwrap();
+        assert!(client_resp.contains("202 Accepted"), "client_resp={client_resp}");
+        assert!(client_resp.contains("edited-res-body"), "client_resp={client_resp}");
+
+        proxy_task.abort();
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_websocket_upgrade_and_frame_capture_e2e() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Mock WebSocket echo server
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            let (mut sock, _) = mock_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy-accept\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Read masked client frame and send back an unmasked server text frame
+            let mut frame_buf = [0u8; 256];
+            let _ = sock.read(&mut frame_buf).await.unwrap();
+            // Unmasked server text frame: "pong!"
+            let server_frame: &[u8] = &[0x81, 0x05, b'p', b'o', b'n', b'g', b'!'];
+            sock.write_all(server_frame).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = CaManager::load_or_create(dir.path()).unwrap();
+        let ipt = IptablesManager::new(false, 0, 18081);
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let state = AppState::new(proxy_port, 18081, dir.path(), ca, ipt);
+        state.capture.write().unwrap().capturing = true;
+
+        let proxy_state = Arc::clone(&state);
+        let proxy_task = tokio::spawn(async move {
+            let _ = crate::proxy::run_proxy_server(proxy_state).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .unwrap();
+        let upgrade_req = format!(
+            "GET http://127.0.0.1:{}/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            mock_addr.port(),
+            mock_addr.port()
+        );
+        client.write_all(upgrade_req.as_bytes()).await.unwrap();
+
+        // Read 101 response
+        let mut resp_buf = [0u8; 512];
+        let n = client.read(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_str.contains("101 Switching Protocols"), "resp_str={resp_str}");
+
+        // Send masked client text frame: "ping!" with mask [0x11, 0x22, 0x33, 0x44]
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let payload = b"ping!";
+        let mut client_frame = vec![0x81, 0x80 | (payload.len() as u8)];
+        client_frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            client_frame.push(b ^ mask[i % 4]);
+        }
+        client.write_all(&client_frame).await.unwrap();
+
+        // Read server's unmasked frame
+        let mut srv_buf = [0u8; 64];
+        let sn = client.read(&mut srv_buf).await.unwrap();
+        assert_eq!(&srv_buf[..sn], &[0x81, 0x05, b'p', b'o', b'n', b'g', b'!']);
+        drop(client);
+
+        // Give relay task a moment to record both frames
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let (flows, total) = state.store.query(&FlowFilter::default());
+        assert_eq!(total, 1);
+        assert_eq!(flows[0].protocol, "WS");
+        assert_eq!(flows[0].status, 101);
+        assert_eq!(flows[0].ws_frame_count, 2);
+
+        let detail = state.store.get(flows[0].id).unwrap();
+        assert_eq!(detail.ws_frames.len(), 2);
+        assert!(detail.ws_frames.iter().any(|f| f.direction == "send" && f.payload_text == "ping!"));
+        assert!(detail.ws_frames.iter().any(|f| f.direction == "recv" && f.payload_text == "pong!"));
+
+        proxy_task.abort();
+        mock_task.abort();
+    }
+}

@@ -1,0 +1,204 @@
+package com.skynet.capture.data.api
+
+import com.skynet.capture.data.model.BreakpointRule
+import com.skynet.capture.data.model.BreakpointRulesResponse
+import com.skynet.capture.data.model.CaInfo
+import com.skynet.capture.data.model.CaptureStartRequest
+import com.skynet.capture.data.model.CaptureStartResponse
+import com.skynet.capture.data.model.CaptureStopResponse
+import com.skynet.capture.data.model.ClearFlowsResponse
+import com.skynet.capture.data.model.CreateBreakpointRuleRequest
+import com.skynet.capture.data.model.CreateRewriteRuleRequest
+import com.skynet.capture.data.model.FlowDetail
+import com.skynet.capture.data.model.FlowsResponse
+import com.skynet.capture.data.model.HealthResponse
+import com.skynet.capture.data.model.OkResponse
+import com.skynet.capture.data.model.PendingBreakpointsResponse
+import com.skynet.capture.data.model.ReplayRequest
+import com.skynet.capture.data.model.ReplayResponse
+import com.skynet.capture.data.model.ResolveBreakpointRequest
+import com.skynet.capture.data.model.RewriteRule
+import com.skynet.capture.data.model.RewriteRulesResponse
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class DaemonApiClient(
+    private val baseUrl: String = DEFAULT_BASE_URL
+) {
+    companion object {
+        const val DEFAULT_BASE_URL = "http://127.0.0.1:18081"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
+        encodeDefaults = true
+    }
+
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .proxy(java.net.Proxy.NO_PROXY)
+        .build()
+
+    suspend fun getHealth(): Result<HealthResponse> = executeGet("/api/health")
+
+    suspend fun startCapture(request: CaptureStartRequest): Result<CaptureStartResponse> =
+        executePost("/api/capture/start", json.encodeToString(request))
+
+    suspend fun stopCapture(): Result<CaptureStopResponse> =
+        executePost("/api/capture/stop", "{}")
+
+    suspend fun getFlows(
+        sinceId: Long = 0L,
+        limit: Int = 200,
+        query: String = "",
+        method: String = "",
+        statusGroup: String = "",
+        uid: Int? = null
+    ): Result<FlowsResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val urlBuilder = "$baseUrl/api/flows".toHttpUrl().newBuilder()
+                .addQueryParameter("since_id", sinceId.toString())
+                .addQueryParameter("limit", limit.toString())
+            if (query.isNotBlank()) urlBuilder.addQueryParameter("q", query)
+            if (method.isNotBlank()) urlBuilder.addQueryParameter("method", method)
+            if (statusGroup.isNotBlank()) urlBuilder.addQueryParameter("status_group", statusGroup)
+            if (uid != null && uid >= 0) urlBuilder.addQueryParameter("uid", uid.toString())
+
+            val req = Request.Builder()
+                .url(urlBuilder.build())
+                .get()
+                .build()
+            executeAndDecode<FlowsResponse>(req)
+        }
+    }
+
+    suspend fun getFlowDetail(id: Long): Result<FlowDetail> =
+        executeGet("/api/flows/$id")
+
+    suspend fun clearFlows(): Result<ClearFlowsResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("$baseUrl/api/flows")
+                .delete()
+                .build()
+            executeAndDecode<ClearFlowsResponse>(req)
+        }
+    }
+
+    suspend fun exportHar(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("$baseUrl/api/flows/export/har")
+                .get()
+                .build()
+            client.newCall(req).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException("HTTP ${response.code}: $body")
+                }
+                body
+            }
+        }
+    }
+
+    suspend fun getCaInfo(): Result<CaInfo> = executeGet("/api/ca/info")
+
+    suspend fun regenerateCa(): Result<CaInfo> = executePost("/api/ca/regenerate", "{}")
+
+    suspend fun replay(request: ReplayRequest): Result<ReplayResponse> =
+        executePost("/api/replay", json.encodeToString(request))
+
+    // ---- v1.1 Rewrite / Map Local Rules ----
+
+    suspend fun getRewriteRules(): Result<RewriteRulesResponse> =
+        executeGet("/api/rules/rewrite")
+
+    suspend fun createRewriteRule(request: CreateRewriteRuleRequest): Result<RewriteRule> =
+        executePost("/api/rules/rewrite", json.encodeToString(request))
+
+    suspend fun toggleRewriteRule(id: Long): Result<RewriteRule> =
+        executePost("/api/rules/rewrite/$id/toggle", "{}")
+
+    suspend fun deleteRewriteRule(id: Long): Result<OkResponse> =
+        executeDelete("/api/rules/rewrite/$id")
+
+    // ---- v1.1 Breakpoint Rules & Pending ----
+
+    suspend fun getBreakpointRules(): Result<BreakpointRulesResponse> =
+        executeGet("/api/breakpoints/rules")
+
+    suspend fun createBreakpointRule(request: CreateBreakpointRuleRequest): Result<BreakpointRule> =
+        executePost("/api/breakpoints/rules", json.encodeToString(request))
+
+    suspend fun toggleBreakpointRule(id: Long): Result<BreakpointRule> =
+        executePost("/api/breakpoints/rules/$id/toggle", "{}")
+
+    suspend fun deleteBreakpointRule(id: Long): Result<OkResponse> =
+        executeDelete("/api/breakpoints/rules/$id")
+
+    suspend fun getPendingBreakpoints(): Result<PendingBreakpointsResponse> =
+        executeGet("/api/breakpoints/pending")
+
+    suspend fun resolvePendingBreakpoint(
+        id: Long,
+        request: ResolveBreakpointRequest
+    ): Result<OkResponse> =
+        executePost("/api/breakpoints/pending/$id/resolve", json.encodeToString(request))
+
+    private suspend inline fun <reified T> executeGet(path: String): Result<T> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("$baseUrl$path")
+                    .get()
+                    .build()
+                executeAndDecode<T>(req)
+            }
+        }
+
+    private suspend inline fun <reified T> executePost(path: String, jsonBody: String): Result<T> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("$baseUrl$path")
+                    .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                executeAndDecode<T>(req)
+            }
+        }
+
+    private suspend inline fun <reified T> executeDelete(path: String): Result<T> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("$baseUrl$path")
+                    .delete()
+                    .build()
+                executeAndDecode<T>(req)
+            }
+        }
+
+    private inline fun <reified T> executeAndDecode(request: Request): T {
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IOException("HTTP ${response.code}: ${body.take(256)}")
+            }
+            return json.decodeFromString(body)
+        }
+    }
+}

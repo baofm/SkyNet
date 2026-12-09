@@ -1,0 +1,244 @@
+package com.skynet.capture.ui
+
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import com.skynet.capture.service.FloatingWindowService
+import com.skynet.capture.ui.screens.AppFilterScreen
+import com.skynet.capture.ui.screens.BreakpointEditorDialog
+import com.skynet.capture.ui.screens.CaptureScreen
+import com.skynet.capture.ui.screens.FlowDetailScreen
+import com.skynet.capture.ui.screens.RulesScreen
+import com.skynet.capture.ui.screens.ToolsScreen
+
+@Composable
+fun SkyNetAppScaffold(viewModel: MainViewModel) {
+    val state by viewModel.uiState.collectAsState()
+    val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    var currentTab by remember { mutableIntStateOf(0) }
+    var showBreakpointDialog by remember { mutableStateOf(false) }
+
+    val handleToggleFloatingWindow: () -> Unit = {
+        if (!Settings.canDrawOverlays(context)) {
+            viewModel.showMessage("请先授予「显示在其他应用的上层」悬浮窗权限，授权后再点击开启")
+            try {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${context.packageName}")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            } catch (_: Exception) {
+                viewModel.showMessage("无法打开悬浮窗权限设置页，请在系统设置中手动授权")
+            }
+        } else {
+            val started = FloatingWindowService.toggle(context)
+            viewModel.showMessage(if (started) "已开启抓包悬浮窗" else "已关闭抓包悬浮窗")
+        }
+    }
+
+    LaunchedEffect(state.snackbarMessage) {
+        val msg = state.snackbarMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearSnackbar()
+        }
+    }
+
+    LaunchedEffect(currentTab) {
+        if (currentTab == 1 && state.isDaemonOnline) {
+            viewModel.refreshRules()
+        }
+    }
+
+    val detail = state.selectedFlowDetail
+    if (detail != null) {
+        BackHandler { viewModel.closeFlowDetail() }
+        Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { padding ->
+            Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+                FlowDetailScreen(
+                    flow = detail,
+                    appInfoCache = viewModel.appInfoCache,
+                    isReplaying = state.isReplaying,
+                    lastReplayResponse = state.lastReplayResponse,
+                    onBack = { viewModel.closeFlowDetail() },
+                    onReplay = { method, url, headers, body ->
+                        viewModel.replayFlow(method, url, headers, body)
+                    },
+                    onCopiedToast = { msg ->
+                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                )
+            }
+        }
+        return
+    }
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = currentTab == 0,
+                    onClick = { currentTab = 0 },
+                    icon = { Icon(Icons.Default.NetworkCheck, contentDescription = null) },
+                    label = { Text("抓包") }
+                )
+                NavigationBarItem(
+                    selected = currentTab == 1,
+                    onClick = { currentTab = 1 },
+                    icon = {
+                        if (state.pendingBreakpoints.isNotEmpty()) {
+                            BadgedBox(
+                                badge = {
+                                    Badge { Text("${state.pendingBreakpoints.size}") }
+                                }
+                            ) {
+                                Icon(Icons.Default.Tune, contentDescription = null)
+                            }
+                        } else {
+                            Icon(Icons.Default.Tune, contentDescription = null)
+                        }
+                    },
+                    label = { Text("规则") }
+                )
+                NavigationBarItem(
+                    selected = currentTab == 2,
+                    onClick = { currentTab = 2 },
+                    icon = { Icon(Icons.Default.Apps, contentDescription = null) },
+                    label = { Text("应用") }
+                )
+                NavigationBarItem(
+                    selected = currentTab == 3,
+                    onClick = { currentTab = 3 },
+                    icon = { Icon(Icons.Default.Build, contentDescription = null) },
+                    label = { Text("工具") }
+                )
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (currentTab) {
+                0 -> CaptureScreen(
+                    state = state,
+                    appInfoCache = viewModel.appInfoCache,
+                    onToggleCapture = { viewModel.toggleCapture() },
+                    onSearchChange = { viewModel.updateSearchQuery(it) },
+                    onMethodFilterChange = { viewModel.updateMethodFilter(it) },
+                    onStatusFilterChange = { viewModel.updateStatusFilter(it) },
+                    onClearFlows = { viewModel.clearFlows() },
+                    onExportHar = {
+                        viewModel.exportHar { shareIntent: Intent ->
+                            context.startActivity(shareIntent)
+                        }
+                    },
+                    onRefresh = { viewModel.refreshDaemonHealth() },
+                    onFlowClick = { id -> viewModel.openFlowDetail(id) },
+                    onToggleFloatingWindow = handleToggleFloatingWindow,
+                    onOpenPendingBreakpoint = { showBreakpointDialog = true }
+                )
+                1 -> RulesScreen(
+                    state = state,
+                    onRefresh = { viewModel.refreshRules() },
+                    onCreateRewriteRule = { viewModel.createRewriteRule(it) },
+                    onToggleRewriteRule = { viewModel.toggleRewriteRule(it) },
+                    onDeleteRewriteRule = { viewModel.deleteRewriteRule(it) },
+                    onCreateBreakpointRule = { viewModel.createBreakpointRule(it) },
+                    onToggleBreakpointRule = { viewModel.toggleBreakpointRule(it) },
+                    onDeleteBreakpointRule = { viewModel.deleteBreakpointRule(it) },
+                    onOpenPendingBreakpoint = { showBreakpointDialog = true }
+                )
+                2 -> AppFilterScreen(
+                    state = state,
+                    onModeChange = { viewModel.setCaptureMode(it) },
+                    onSearchChange = { viewModel.updateAppSearchQuery(it) },
+                    onShowSystemAppsChange = { viewModel.setShowSystemApps(it) },
+                    onToggleUid = { viewModel.toggleAppUid(it) },
+                    onClearSelected = { viewModel.clearSelectedUids() }
+                )
+                3 -> ToolsScreen(
+                    state = state,
+                    onRefreshStatus = { viewModel.refreshEnvironmentStatus() },
+                    onStartDaemon = { viewModel.startDaemon() },
+                    onStopDaemon = { viewModel.stopDaemon() },
+                    onInstallSystemCa = { viewModel.installSystemCa() },
+                    onRegenerateCa = { viewModel.regenerateCa() },
+                    onPortModeChange = { viewModel.setPortMode(it) },
+                    onCustomPortsTextChange = { viewModel.updateCustomPortsText(it) },
+                    onApplyCustomPorts = { viewModel.applyCustomPorts(it) },
+                    onBypassHostsChange = { viewModel.updateBypassHosts(it) },
+                    onBlockQuicChange = { viewModel.setBlockQuic(it) },
+                    onToggleFloatingWindow = handleToggleFloatingWindow,
+                    onEmergencyResetNetwork = { viewModel.emergencyResetNetworkRules() }
+                )
+            }
+
+            if (state.isLoadingDetail) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
+                }
+            }
+        }
+    }
+
+    val activePending = state.pendingBreakpoints.firstOrNull()
+    if (showBreakpointDialog && activePending != null) {
+        BreakpointEditorDialog(
+            pending = activePending,
+            onDismiss = { showBreakpointDialog = false },
+            onResolve = { action, status, headersText, bodyText ->
+                viewModel.resolvePendingBreakpoint(
+                    id = activePending.id,
+                    action = action,
+                    status = status,
+                    headersText = headersText,
+                    bodyText = bodyText
+                )
+                if (state.pendingBreakpoints.size <= 1) {
+                    showBreakpointDialog = false
+                }
+            }
+        )
+    } else if (showBreakpointDialog && activePending == null) {
+        showBreakpointDialog = false
+    }
+}

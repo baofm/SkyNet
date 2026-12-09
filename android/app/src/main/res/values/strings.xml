@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SkyNet</string>
+    <string name="xposed_description">SkyNet 抓包辅助模块：模块状态自检与目标应用诊断日志/代理配置辅助</string>
+</resources>
