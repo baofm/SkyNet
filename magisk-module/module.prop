@@ -1,0 +1,6 @@
+id=skynet_ca
+name=SkyNet Trust & CA Helper
+version=v1.0.0
+versionCode=100
+author=SkyNet
+description=Systemless CA trust store sync (Android 10-15+ APEX Conscrypt) & LSPosed JustTrustMe helper for SkyNet packet capture.

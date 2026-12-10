@@ -21,6 +21,7 @@ key.properties
 *.apk
 *.aab
 *.log
+magisk-module/dist/
 
 # OS files
 .DS_Store

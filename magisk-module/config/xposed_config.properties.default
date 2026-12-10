@@ -1,0 +1,29 @@
+# SkyNet LSPosed JustTrustMe Configuration
+# Path on device: /data/local/tmp/skynet/xposed_config.properties
+# Ensure file permissions are 0644 so scoped target apps can read it.
+
+# Global master switch
+enabled=true
+
+# Enable JustTrustMe-style TLS / SSL Pinning debug hooks
+ssl_unpinning=true
+
+# Ignore Proxy.NO_PROXY in OkHttpClient.Builder.proxy()
+bypass_no_proxy=true
+
+# Auto-proceed WebViewClient.onReceivedSslError()
+webview_ssl_bypass=true
+
+# Verbose hook hit logging in LSPosed logs
+log_verbose=false
+
+# Scope filter mode:
+#   blacklist - hook all LSPosed-scoped apps EXCEPT disabled_packages (default)
+#   whitelist - ONLY hook apps listed in enabled_packages
+mode=blacklist
+
+# Comma-separated package names (used when mode=whitelist)
+enabled_packages=
+
+# Comma-separated package names (used when mode=blacklist)
+disabled_packages=com.skynet.capture

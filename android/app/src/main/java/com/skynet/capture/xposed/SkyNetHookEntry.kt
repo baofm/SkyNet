@@ -1,26 +1,32 @@
 package com.skynet.capture.xposed
 
 import de.robv.android.xposed.IXposedHookLoadPackage
+import de.robv.android.xposed.IXposedHookZygoteInit
 import de.robv.android.xposed.XC_MethodReplacement
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
-import java.io.File
-import java.util.Properties
 
 /**
- * Integrated LSPosed module entry point.
+ * Integrated LSPosed module entry point for SkyNet.
  *
  * 1. Self-hooks [HookStatus.isModuleActive] to return true inside SkyNet itself.
- * 2. Provides a crash-safe diagnostic hook skeleton for scoped target apps.
+ * 2. Applies JustTrustMe-style Java TLS/Cronet/WebView hooks AND native BoringSSL/OpenSSL
+ *    PLT/GOT hooks (`libskynet_ssl_hook.so`) to scoped target apps.
  */
-class SkyNetHookEntry : IXposedHookLoadPackage {
+class SkyNetHookEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
 
     companion object {
         private const val SELF_PACKAGE = "com.skynet.capture"
         private const val HOOK_STATUS_CLASS = "com.skynet.capture.xposed.HookStatus"
-        private const val CONFIG_PATH = "/data/local/tmp/skynet/xposed_config.properties"
         private const val TAG = "[SkyNet-Xposed]"
+
+        @Volatile
+        private var moduleApkPath: String? = null
+    }
+
+    override fun initZygote(startupParam: IXposedHookZygoteInit.StartupParam) {
+        moduleApkPath = startupParam.modulePath
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -30,7 +36,6 @@ class SkyNetHookEntry : IXposedHookLoadPackage {
                 return
             }
 
-            // Safe diagnostic hook entry for scoped target applications
             handleTargetPackage(lpparam)
         } catch (t: Throwable) {
             safeLog("Unhandled error in handleLoadPackage(${lpparam.packageName}): ${t.message}")
@@ -53,25 +58,24 @@ class SkyNetHookEntry : IXposedHookLoadPackage {
 
     private fun handleTargetPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         try {
-            val props = readOptionalConfig()
-            val enabled = props.getProperty("enabled", "true").equals("true", ignoreCase = true)
-            if (!enabled) return
-
-            val disabledPkgs = props.getProperty("disabled_packages", "")
-                .split(",")
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .toSet()
-
-            if (lpparam.packageName in disabledPkgs) {
+            val config = XposedConfig.load()
+            if (!config.shouldHookPackage(lpparam.packageName)) {
                 return
             }
 
-            safeLog("Diagnostic hook attached to ${lpparam.packageName} (process=${lpparam.processName})")
+            val installedHooks = SslUnpinningHooks.installAll(lpparam, config).toMutableList()
+            if (config.sslUnpinning) {
+                if (NativeSslHookBridge.install(moduleApkPath, config.logVerbose)) {
+                    installedHooks += "NativeBoringSSL"
+                }
+            }
 
-            // Optional proxy property diagnostic check (only when explicitly requested via config)
-            val logProxyEnv = props.getProperty("log_proxy_env", "false").equals("true", ignoreCase = true)
-            if (logProxyEnv) {
+            safeLog(
+                "Attached to ${lpparam.packageName} (process=${lpparam.processName}) | " +
+                    "hooks=[${installedHooks.joinToString(", ")}]"
+            )
+
+            if (config.logProxyEnv) {
                 val httpHost = System.getProperty("http.proxyHost") ?: "<none>"
                 val httpPort = System.getProperty("http.proxyPort") ?: "<none>"
                 safeLog("Proxy env for ${lpparam.packageName}: http.proxy=$httpHost:$httpPort")
@@ -79,19 +83,6 @@ class SkyNetHookEntry : IXposedHookLoadPackage {
         } catch (t: Throwable) {
             safeLog("Target hook error in ${lpparam.packageName}: ${t.message}")
         }
-    }
-
-    private fun readOptionalConfig(): Properties {
-        val props = Properties()
-        try {
-            val file = File(CONFIG_PATH)
-            if (file.exists() && file.canRead()) {
-                file.inputStream().use { props.load(it) }
-            }
-        } catch (_: Throwable) {
-            // Config file may not exist or be unreadable inside app sandbox; fall back to defaults
-        }
-        return props
     }
 
     private fun safeLog(message: String) {
