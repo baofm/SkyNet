@@ -99,6 +99,8 @@ data class FlowDetail(
     @SerialName("res_body_text") val resBodyText: String = "",
     @SerialName("req_is_binary") val reqIsBinary: Boolean = false,
     @SerialName("res_is_binary") val resIsBinary: Boolean = false,
+    @SerialName("req_text_truncated") val reqTextTruncated: Boolean? = null,
+    @SerialName("res_text_truncated") val resTextTruncated: Boolean? = null,
     val error: String? = null,
     val rewritten: Boolean = false,
     @SerialName("matched_rule") val matchedRule: String? = null,

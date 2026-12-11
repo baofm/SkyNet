@@ -133,9 +133,13 @@ Response `200 OK`:
   "res_body_text": "{\"ok\":true}",
   "req_is_binary": false,
   "res_is_binary": false,
+  "req_text_truncated": false,
+  "res_text_truncated": false,
   "error": null
 }
 ```
+
+The daemon stores up to 1 MiB of wire bytes per body in the Base64 fields. The text fields contain up to 1 MiB after decompression, ending on a complete UTF-8 character. The corresponding `*_text_truncated` flag indicates that additional decoded text was omitted.
 
 ## 5. Clear Flows
 `DELETE /api/flows`

@@ -76,6 +76,8 @@ pub struct FlowDetail {
     pub res_body_text: String,
     pub req_is_binary: bool,
     pub res_is_binary: bool,
+    pub req_text_truncated: bool,
+    pub res_text_truncated: bool,
     pub error: Option<String>,
     pub rewritten: bool,
     pub matched_rule: Option<String>,
@@ -181,9 +183,8 @@ impl FlowStore {
         let req_capped = cap_slice(&input.req_body, MAX_BODY_BYTES);
         let res_capped = cap_slice(&input.res_body, MAX_BODY_BYTES);
 
-        let (req_body_text, req_is_binary) = decode_body_for_display(req_capped, req_ce, req_ct);
-        let (res_body_text, res_is_binary) =
-            decode_body_for_display(res_capped, res_ce, &content_type);
+        let req = decode_body(&input.req_body, req_ce, req_ct, MAX_BODY_BYTES);
+        let res = decode_body(&input.res_body, res_ce, &content_type, MAX_BODY_BYTES);
 
         let detail = FlowDetail {
             id,
@@ -206,10 +207,12 @@ impl FlowStore {
             res_headers: input.res_headers,
             req_body_base64: BASE64_STANDARD.encode(req_capped),
             res_body_base64: BASE64_STANDARD.encode(res_capped),
-            req_body_text,
-            res_body_text,
-            req_is_binary,
-            res_is_binary,
+            req_body_text: req.text,
+            res_body_text: res.text,
+            req_is_binary: req.binary,
+            res_is_binary: res.binary,
+            req_text_truncated: req.truncated,
+            res_text_truncated: res.truncated,
             error: input.error,
             rewritten: input.rewritten,
             matched_rule: input.matched_rule,
@@ -524,37 +527,82 @@ pub fn decode_body_for_display(
     content_encoding: Option<&str>,
     content_type: &str,
 ) -> (String, bool) {
-    if raw.is_empty() {
-        return (String::new(), false);
-    }
+    let body = decode_body(raw, content_encoding, content_type, raw.len());
+    (body.text, body.binary)
+}
 
+struct DisplayBody {
+    text: String,
+    binary: bool,
+    truncated: bool,
+}
+
+fn decode_body(
+    raw: &[u8],
+    content_encoding: Option<&str>,
+    content_type: &str,
+    raw_limit: usize,
+) -> DisplayBody {
+    // Read one extra decoded byte so an exact fit is distinguishable from a cut.
+    let probe_limit = MAX_BODY_BYTES + 1;
     let decoded_owned: Option<Vec<u8>> = content_encoding.and_then(|ce| {
         let enc = ce.trim().to_ascii_lowercase();
         if enc.contains("gzip") {
-            decompress_limited(GzDecoder::new(raw), MAX_BODY_BYTES)
+            decompress_limited(GzDecoder::new(raw), probe_limit)
         } else if enc.contains("br") {
-            decompress_limited(brotli::Decompressor::new(raw, 4096), MAX_BODY_BYTES)
+            decompress_limited(brotli::Decompressor::new(raw, 4096), probe_limit)
         } else if enc.contains("deflate") {
-            decompress_limited(ZlibDecoder::new(raw), MAX_BODY_BYTES)
-                .or_else(|| decompress_limited(DeflateDecoder::new(raw), MAX_BODY_BYTES))
+            decompress_limited(ZlibDecoder::new(raw), probe_limit)
+                .or_else(|| decompress_limited(DeflateDecoder::new(raw), probe_limit))
         } else {
             None
         }
     });
 
-    let bytes = decoded_owned.as_deref().unwrap_or(raw);
-
-    if is_binary_content_type(content_type) {
-        return (String::new(), true);
+    let (source, limit) = match decoded_owned.as_deref() {
+        Some(decoded) => (decoded, MAX_BODY_BYTES),
+        None => (raw, raw_limit),
+    };
+    let truncated = source.len() > limit;
+    let bytes = cap_slice(source, limit);
+    let binary = DisplayBody {
+        text: String::new(),
+        binary: true,
+        truncated: false,
+    };
+    if !bytes.is_empty() && (is_binary_content_type(content_type) || bytes.contains(&0)) {
+        return binary;
     }
-
-    if bytes.contains(&0) {
-        return (String::new(), true);
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) if truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap()
+        }
+        Err(_) => return binary,
+    };
+    // Some servers send UTF-8 JSON as generic binary. Keep other octet streams in Hex.
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    if !text.is_empty() && mime.eq_ignore_ascii_case("application/octet-stream") {
+        let mut chars = text
+            .trim_start_matches('\u{feff}')
+            .chars()
+            .filter(|c| !c.is_whitespace());
+        let json = matches!(
+            (chars.next(), chars.next()),
+            (Some('{'), Some('"' | '}'))
+                | (
+                    Some('['),
+                    Some(']' | '{' | '[' | '"' | '-' | '0'..='9' | 't' | 'f' | 'n')
+                )
+        );
+        if !json {
+            return binary;
+        }
     }
-
-    match std::str::from_utf8(bytes) {
-        Ok(text) => (text.to_string(), false),
-        Err(_) => (String::new(), true),
+    DisplayBody {
+        text: text.to_owned(),
+        binary: false,
+        truncated,
     }
 }
 
@@ -571,7 +619,6 @@ fn is_binary_content_type(ct: &str) -> bool {
         || lower.starts_with("audio/")
         || lower.starts_with("video/")
         || lower.starts_with("font/")
-        || lower.contains("application/octet-stream")
         || lower.contains("application/pdf")
         || lower.contains("application/zip")
         || lower.contains("application/gzip")
@@ -647,6 +694,47 @@ mod tests {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write;
+
+    #[test]
+    fn large_json_preview_keeps_complete_utf8_for_plain_and_compressed_bodies() {
+        let prefix = format!("[\"{}", "a".repeat(MAX_BODY_BYTES - 3));
+        let json = format!("{prefix}猫\"]");
+        // Stored gzip blocks make the wire representation larger than the raw capture limit.
+        let mut gz = GzEncoder::new(Vec::new(), Compression::none());
+        gz.write_all(json.as_bytes()).unwrap();
+        let compressed = gz.finish().unwrap();
+        assert!(compressed.len() > MAX_BODY_BYTES);
+        for body in [
+            decode_body(
+                json.as_bytes(),
+                None,
+                "application/octet-stream",
+                MAX_BODY_BYTES,
+            ),
+            decode_body(
+                &compressed,
+                Some("gzip"),
+                "application/json",
+                MAX_BODY_BYTES,
+            ),
+        ] {
+            assert_eq!(body.text, prefix);
+            assert!(!body.binary);
+            assert!(body.truncated);
+        }
+        let exact = decode_body(prefix.as_bytes(), None, "application/json", prefix.len());
+        assert!(!exact.truncated);
+        assert!(decode_body(b"[\x22\xff\x22]", None, "application/json", 4).binary);
+        assert!(
+            decode_body(
+                b"PK\x03\x04",
+                None,
+                "application/octet-stream",
+                MAX_BODY_BYTES
+            )
+            .binary
+        );
+    }
 
     #[test]
     fn test_flow_store_ring_filter_and_har() {

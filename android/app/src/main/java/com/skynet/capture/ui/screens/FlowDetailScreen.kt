@@ -50,10 +50,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -69,7 +69,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.skynet.capture.core.AppInfoCache
+import com.skynet.capture.core.BodyCursor
 import com.skynet.capture.core.BodyFormatter
+import com.skynet.capture.core.BodyPreview
 import com.skynet.capture.core.BodyViewMode
 import com.skynet.capture.core.FormattedBodyResult
 import com.skynet.capture.data.model.FlowDetail
@@ -178,23 +180,23 @@ fun FlowDetailScreen(
                 0 -> OverviewTab(flow = flow, appInfoCache = appInfoCache)
                 1 -> key(flow.id, "req") {
                     MessageTab(
-                        flowId = flow.id,
-                        tabKey = "req",
                         headers = flow.reqHeaders,
                         bodyText = flow.reqBodyText,
                         bodyBase64 = flow.reqBodyBase64,
                         isBinary = flow.reqIsBinary,
+                        textTruncated = flow.reqTextTruncated,
+                        wireSize = flow.reqSize,
                         onCopiedToast = onCopiedToast
                     )
                 }
                 2 -> key(flow.id, "res") {
                     MessageTab(
-                        flowId = flow.id,
-                        tabKey = "res",
                         headers = flow.resHeaders,
                         bodyText = flow.resBodyText,
                         bodyBase64 = flow.resBodyBase64,
                         isBinary = flow.resIsBinary,
+                        textTruncated = flow.resTextTruncated,
+                        wireSize = flow.resSize,
                         onCopiedToast = onCopiedToast
                     )
                 }
@@ -302,46 +304,42 @@ private fun KeyValueRow(key: String, value: String, isError: Boolean = false) {
 
 @Composable
 private fun MessageTab(
-    flowId: Long,
-    tabKey: String,
     headers: List<List<String>>,
     bodyText: String,
     bodyBase64: String,
     isBinary: Boolean,
+    textTruncated: Boolean?,
+    wireSize: Long,
     onCopiedToast: (String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    var viewMode by remember(flowId, tabKey, isBinary) {
-        mutableStateOf(if (isBinary) BodyViewMode.HEX else BodyViewMode.JSON)
-    }
-    var maxDisplayChars by remember(flowId, tabKey, viewMode) {
-        mutableIntStateOf(BodyFormatter.DEFAULT_PREVIEW_CHARS)
-    }
-    var maxHexBytes by remember(flowId, tabKey, viewMode) {
-        mutableIntStateOf(BodyFormatter.DEFAULT_HEX_BYTES)
-    }
-
-    var formattedResult by remember(flowId, tabKey) { mutableStateOf<FormattedBodyResult?>(null) }
-    var isFormatting by remember(flowId, tabKey) { mutableStateOf(true) }
-
-    LaunchedEffect(flowId, tabKey, bodyText, bodyBase64, isBinary, viewMode, maxDisplayChars, maxHexBytes) {
-        isFormatting = true
-        val result = withContext(Dispatchers.Default) {
-            BodyFormatter.formatBodyChunked(
-                text = bodyText,
-                base64 = bodyBase64,
-                isBinary = isBinary,
-                mode = viewMode,
-                maxDisplayChars = maxDisplayChars,
-                maxHexBytes = maxHexBytes
-            )
+    val prepared by produceState<BodyPreview?>(null, bodyText, bodyBase64, isBinary, textTruncated, wireSize, headers) {
+        value = withContext(Dispatchers.Default) {
+            BodyFormatter.preparePreview(bodyText, bodyBase64, isBinary, textTruncated, wireSize, headers)
         }
-        formattedResult = result
-        isFormatting = false
     }
+    val body = prepared
+    if (body == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        return
+    }
+    var selectedMode by remember(body) { mutableStateOf(body.defaultMode) }
+    val viewMode = selectedMode
+    val pages = remember(body, viewMode) { mutableStateListOf(BodyCursor()) }
+    val cursor = pages.last()
+    var maxHexBytes by remember(body, viewMode) { mutableIntStateOf(BodyFormatter.DEFAULT_HEX_BYTES) }
+    val hexLimit = maxHexBytes
+    val formattedResult by key(body, viewMode, cursor, hexLimit) {
+        produceState<FormattedBodyResult?>(null) {
+            value = withContext(Dispatchers.Default) {
+                BodyFormatter.formatBodyPage(body, bodyBase64, viewMode, cursor, hexLimit)
+            }
+        }
+    }
+    val isFormatting = formattedResult == null
 
     val surfaceVariantColor = MaterialTheme.colorScheme.surfaceVariant
     val bodyMonoStyle = MaterialTheme.typography.bodySmall.copy(
@@ -442,7 +440,7 @@ private fun MessageTab(
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
-                    val bytesEst = formattedResult?.totalBytesEstimate ?: 0
+                    val bytesEst = body.storedBytes
                     if (bytesEst > 0) {
                         Text(
                             text = BodyFormatter.formatBytes(bytesEst.toLong()),
@@ -458,6 +456,8 @@ private fun MessageTab(
                     }
                     IconButton(
                         modifier = Modifier.size(28.dp),
+                        enabled = !isFormatting && (!body.binary || viewMode == BodyViewMode.HEX ||
+                            (viewMode == BodyViewMode.JSON && body.grpc?.json != null)),
                         onClick = {
                             scope.launch {
                                 val textToCopy = withContext(Dispatchers.Default) {
@@ -465,16 +465,10 @@ private fun MessageTab(
                                         viewMode == BodyViewMode.HEX -> {
                                             formattedResult?.chunks?.joinToString("\n").orEmpty()
                                         }
-                                        bodyText.isNotEmpty() -> {
-                                            if (viewMode == BodyViewMode.JSON && BodyFormatter.looksLikeJson(bodyText)) {
-                                                BodyFormatter.prettyPrintJsonFast(
-                                                    bodyText,
-                                                    maxOutputChars = BodyFormatter.MAX_CLIPBOARD_CHARS + 1
-                                                ).first
-                                            } else {
-                                                bodyText
-                                            }
-                                        }
+                                        viewMode == BodyViewMode.JSON && body.json -> BodyFormatter.prettyPrintJsonFast(
+                                            body.jsonText, maxOutputChars = BodyFormatter.MAX_CLIPBOARD_CHARS + 1
+                                        ).first
+                                        body.text.isNotEmpty() -> body.text
                                         else -> formattedResult?.chunks?.joinToString("\n").orEmpty()
                                     }
                                 }
@@ -504,11 +498,25 @@ private fun MessageTab(
                     BodyViewMode.entries.forEach { mode ->
                         FilterChip(
                             selected = viewMode == mode,
-                            onClick = { viewMode = mode },
+                            onClick = { selectedMode = mode },
                             label = { Text(mode.label) }
                         )
                     }
                 }
+            }
+        }
+
+        if (viewMode == BodyViewMode.JSON && body.grpc?.json != null) {
+            item(key = "grpc_format") {
+                Text(body.grpc.note, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 8.dp))
+            }
+        } else if (viewMode != BodyViewMode.HEX && body.truncated && !body.binary) {
+            item(key = "capture_limit") {
+                Text(
+                    text = "正文超出保存上限，仅可查看已保存的部分。",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
             }
         }
 
@@ -531,7 +539,7 @@ private fun MessageTab(
                             strokeWidth = 2.dp
                         )
                         Text(
-                            text = "正在格式化响应体...",
+                            text = "正在格式化正文…",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -542,7 +550,7 @@ private fun MessageTab(
             val chunks = currentResult.chunks
             itemsIndexed(
                 items = chunks,
-                key = { index, _ -> "body_${currentResult.mode.name}_$index" }
+                key = { index, _ -> "body_${viewMode.name}_${cursor.offset}_$index" }
             ) { index, chunk ->
                 val isFirst = index == 0
                 val isLast = index == chunks.lastIndex
@@ -572,65 +580,41 @@ private fun MessageTab(
                 }
             }
 
-            if (currentResult.isTruncated) {
-                item(key = "body_truncated_footer") {
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 10.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
-                        )
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            val summaryText = if (currentResult.mode == BodyViewMode.HEX) {
-                                "已显示前 ${BodyFormatter.formatBytes(currentResult.displayedChars.toLong())} / 共 ${BodyFormatter.formatBytes(currentResult.totalBytesEstimate.toLong())}"
-                            } else {
-                                "内容较大，当前分页预览前 ${BodyFormatter.formatBytes(currentResult.displayedChars.toLong())}（总计约 ${BodyFormatter.formatBytes(currentResult.totalBytesEstimate.toLong())}）"
-                            }
-                            Text(
-                                text = summaryText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (currentResult.mode == BodyViewMode.HEX) {
-                                    if (maxHexBytes < BodyFormatter.MAX_HEX_BYTES) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                maxHexBytes = (maxHexBytes + BodyFormatter.HEX_LOAD_STEP_BYTES)
-                                                    .coerceAtMost(BodyFormatter.MAX_HEX_BYTES)
-                                            },
-                                            enabled = !isFormatting
-                                        ) {
-                                            Text("加载更多 (+16KB)")
-                                        }
-                                    }
-                                } else {
-                                    OutlinedButton(
-                                        onClick = {
-                                            maxDisplayChars = if (maxDisplayChars > Int.MAX_VALUE - BodyFormatter.PREVIEW_LOAD_STEP_CHARS) {
-                                                Int.MAX_VALUE
-                                            } else {
-                                                maxDisplayChars + BodyFormatter.PREVIEW_LOAD_STEP_CHARS
-                                            }
-                                        },
-                                        enabled = !isFormatting
-                                    ) {
-                                        Text("加载更多 (+128KB)")
-                                    }
-                                    TextButton(
-                                        onClick = { maxDisplayChars = Int.MAX_VALUE },
-                                        enabled = !isFormatting
-                                    ) {
-                                        Text("加载全部")
-                                    }
-                                }
-                            }
+            if (viewMode == BodyViewMode.HEX && currentResult.hexBytesShown < body.storedBytes) {
+                item(key = "hex_more") {
+                    Column(Modifier.padding(top = 10.dp)) {
+                        Text("已显示 ${BodyFormatter.formatBytes(currentResult.hexBytesShown.toLong())} / ${BodyFormatter.formatBytes(body.storedBytes.toLong())}")
+                        if (maxHexBytes < BodyFormatter.MAX_HEX_BYTES) {
+                            OutlinedButton(onClick = {
+                                maxHexBytes = (maxHexBytes + BodyFormatter.HEX_LOAD_STEP_BYTES).coerceAtMost(BodyFormatter.MAX_HEX_BYTES)
+                            }) { Text("加载更多 (+16KB)") }
                         }
+                    }
+                }
+            }
+            if (viewMode != BodyViewMode.HEX && (pages.size > 1 || currentResult.nextPage != null)) {
+                item(key = "body_pages") {
+                    val toolbarIndex = 1 + headers.size.coerceAtLeast(1)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                if (pages.size > 1 && pages.last() == cursor) pages.removeAt(pages.lastIndex)
+                                scope.launch { listState.scrollToItem(toolbarIndex) }
+                            },
+                            enabled = pages.size > 1
+                        ) { Text("上一页") }
+                        Text("第 ${pages.size} 页")
+                        OutlinedButton(
+                            onClick = {
+                                if (pages.last() == cursor) currentResult.nextPage?.let { pages.add(it) }
+                                scope.launch { listState.scrollToItem(toolbarIndex) }
+                            },
+                            enabled = currentResult.nextPage != null
+                        ) { Text("下一页") }
                     }
                 }
             }

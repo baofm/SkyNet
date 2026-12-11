@@ -1,8 +1,10 @@
 package com.skynet.capture.core
 
-import android.util.Base64
 import com.skynet.capture.data.model.FlowDetail
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.text.SimpleDateFormat
+import java.util.Base64
 import java.util.Date
 import java.util.Locale
 
@@ -12,23 +14,39 @@ enum class BodyViewMode(val label: String) {
     HEX("Hex")
 }
 
-data class FormattedBodyResult(
-    val mode: BodyViewMode,
+data class BodyCursor(
+    val offset: Int = 0,
+    val indent: Int = 0,
+    val inString: Boolean = false,
+    val escaped: Boolean = false
+)
+
+class BodyPreview(
+    val text: String,
+    val binary: Boolean,
+    val json: Boolean,
+    val truncated: Boolean,
+    val storedBytes: Int,
+    val grpc: GrpcBodyPreview? = null,
+    private val expandedJson: String? = null
+) {
+    val jsonText: String get() = grpc?.json ?: expandedJson ?: text
+    val defaultMode: BodyViewMode get() = if (binary && grpc?.json == null) BodyViewMode.HEX else BodyViewMode.JSON
+}
+
+class FormattedBodyResult(
     val chunks: List<String>,
-    val totalChars: Int,
-    val displayedChars: Int,
-    val isTruncated: Boolean,
-    val totalBytesEstimate: Int,
-    val isJsonFormatted: Boolean = false
+    val nextPage: BodyCursor? = null,
+    val hexBytesShown: Int = 0
 )
 
 object BodyFormatter {
-    const val DEFAULT_PREVIEW_CHARS: Int = 64 * 1024
-    const val PREVIEW_LOAD_STEP_CHARS: Int = 128 * 1024
+    const val PAGE_CHARS: Int = 16 * 1024
     const val DEFAULT_HEX_BYTES: Int = 4096
     const val HEX_LOAD_STEP_BYTES: Int = 16 * 1024
     const val MAX_HEX_BYTES: Int = 128 * 1024
     const val MAX_CLIPBOARD_CHARS: Int = 256 * 1024
+    private const val MAX_CAPTURE_BYTES = 1024 * 1024
 
     private const val MAX_LINES_PER_CHUNK = 24
     private const val MAX_CHARS_PER_CHUNK = 2048
@@ -39,151 +57,83 @@ object BodyFormatter {
         override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
     }
 
-    /**
-     * Format body for virtualized LazyColumn rendering.
-     * Safe to run on a background thread (Dispatchers.Default); avoids unnecessary full Base64
-     * decoding and huge JSON AST allocations, and splits output into small render chunks.
-     */
-    fun formatBodyChunked(
+    fun preparePreview(
         text: String,
         base64: String,
         isBinary: Boolean,
-        mode: BodyViewMode,
-        maxDisplayChars: Int = DEFAULT_PREVIEW_CHARS,
-        maxHexBytes: Int = DEFAULT_HEX_BYTES
-    ): FormattedBodyResult {
-        val hasBase64 = base64.isNotBlank()
-        if (text.isEmpty() && !hasBase64) {
-            return FormattedBodyResult(
-                mode = mode,
-                chunks = listOf("(Empty Body)"),
-                totalChars = 0,
-                displayedChars = 0,
-                isTruncated = false,
-                totalBytesEstimate = 0
+        textTruncated: Boolean?,
+        wireSize: Long,
+        headers: List<List<String>> = emptyList()
+    ): BodyPreview {
+        val storedBytes = if (base64.isEmpty()) text.length else estimateBase64DecodedSize(base64)
+        var truncated = textTruncated ?: (wireSize > storedBytes && base64.isNotEmpty())
+        fun header(name: String): String? = headers.firstOrNull {
+            it.firstOrNull()?.equals(name, ignoreCase = true) == true
+        }?.getOrNull(1)
+        val mime = header("content-type")?.substringBefore(';')?.trim()
+        if (base64.isNotEmpty() && (mime.equals("application/grpc", true) || mime.equals("application/grpc+proto", true))) {
+            val (wire, _) = decodeBase64PrefixSafe(base64, MAX_CAPTURE_BYTES)
+            val grpc = GrpcBodyDecoder.decode(wire, header("grpc-encoding"), wireSize > wire.size || storedBytes > wire.size)
+            return BodyPreview(text, isBinary, grpc.json != null, truncated, storedBytes, grpc)
+        }
+        var source = text
+        // Older daemons may mark a JSON prefix binary when the last UTF-8 character was cut.
+        if (source.isEmpty() && base64.isNotEmpty() && (!isBinary || textTruncated == null)) {
+            val inspect = !isBinary || looksLikeJson(
+                decodeBase64PrefixSafe(base64, 1024).first.toString(Charsets.UTF_8), truncated = true
             )
+            if (inspect) {
+                val (bytes, total) = decodeBase64PrefixSafe(base64, MAX_CAPTURE_BYTES)
+                truncated = truncated || total > bytes.size || (textTruncated == null && bytes.size == MAX_CAPTURE_BYTES)
+                val decoder = Charsets.UTF_8.newDecoder()
+                val chars = CharBuffer.allocate(bytes.size)
+                val status = decoder.decode(ByteBuffer.wrap(bytes), chars, !truncated)
+                if (!status.isError) {
+                    chars.flip()
+                    val decoded = chars.toString()
+                    if (!isBinary || ('\u0000' !in decoded && looksLikeJson(decoded, truncated))) source = decoded
+                }
+            }
         }
+        val isJson = looksLikeJson(source, truncated)
+        val expanded = if (isJson) EncodedJsonPreview.expandDocument(source) else EncodedJsonPreview.value(source)?.toString()
+        return BodyPreview(source, isBinary && source.isEmpty(), isJson || expanded != null, truncated, storedBytes, expandedJson = expanded)
+    }
 
-        val totalBytesEstimate = if (hasBase64) {
-            estimateBase64DecodedSize(base64)
+    fun formatBodyPage(
+        body: BodyPreview,
+        base64: String,
+        mode: BodyViewMode,
+        cursor: BodyCursor,
+        maxHexBytes: Int
+    ): FormattedBodyResult {
+        if (body.text.isEmpty() && base64.isEmpty()) return FormattedBodyResult(listOf("(Empty Body)"))
+        if (mode == BodyViewMode.HEX) {
+            val limit = maxHexBytes.coerceIn(1, MAX_HEX_BYTES)
+            val bytes = if (base64.isNotEmpty()) {
+                decodeBase64PrefixSafe(base64, limit).first
+            } else {
+                val encoded = safeSubstring(body.text, limit).toByteArray(Charsets.UTF_8)
+                if (encoded.size > limit) encoded.copyOf(limit) else encoded
+            }
+            val hex = formatHexDump(bytes, limit, body.storedBytes)
+            return FormattedBodyResult(splitIntoRenderChunks(hex), hexBytesShown = bytes.size)
+        }
+        val grpc = body.grpc
+        if (mode == BodyViewMode.JSON && grpc != null && grpc.json == null) return FormattedBodyResult(listOf(grpc.note))
+        if (body.binary && (mode != BodyViewMode.JSON || grpc?.json == null)) {
+            return FormattedBodyResult(listOf("二进制正文，请切换到 Hex 查看"))
+        }
+        val text = if (mode == BodyViewMode.JSON) body.jsonText else body.text
+        if (text.isEmpty()) return FormattedBodyResult(listOf("(Empty Body)"))
+        val (page, next) = if (mode == BodyViewMode.JSON && body.json) {
+            formatJsonPage(text, cursor, PAGE_CHARS)
         } else {
-            text.length
+            var end = cursor.offset + minOf(PAGE_CHARS, text.length - cursor.offset)
+            if (end < text.length && Character.isHighSurrogate(text[end - 1])) end++
+            text.substring(cursor.offset, end) to if (end < text.length) BodyCursor(end) else null
         }
-
-        return when (mode) {
-            BodyViewMode.JSON -> {
-                if (text.isEmpty() && isBinary) {
-                    val msg = "(Binary payload: ${formatBytes(totalBytesEstimate.toLong())} — switch to Hex view)"
-                    return FormattedBodyResult(
-                        mode = mode,
-                        chunks = listOf(msg),
-                        totalChars = msg.length,
-                        displayedChars = msg.length,
-                        isTruncated = false,
-                        totalBytesEstimate = totalBytesEstimate
-                    )
-                }
-                val src = text.ifEmpty {
-                    decodeBase64PrefixSafe(base64, maxDisplayChars).first.toString(Charsets.UTF_8)
-                }
-                val srcTruncatedByDecode = text.isEmpty() && totalBytesEstimate > maxDisplayChars
-                if (src.isBlank()) {
-                    return FormattedBodyResult(
-                        mode = mode,
-                        chunks = listOf("(Empty Body)"),
-                        totalChars = 0,
-                        displayedChars = 0,
-                        isTruncated = false,
-                        totalBytesEstimate = totalBytesEstimate
-                    )
-                }
-
-                if (looksLikeJson(src)) {
-                    val (formatted, truncatedByFormat) = prettyPrintJsonFast(src, maxOutputChars = maxDisplayChars)
-                    val truncated = truncatedByFormat || srcTruncatedByDecode
-                    val totalApprox = if (truncated) maxOf(src.length, formatted.length) else formatted.length
-                    FormattedBodyResult(
-                        mode = mode,
-                        chunks = splitIntoRenderChunks(formatted),
-                        totalChars = totalApprox,
-                        displayedChars = formatted.length,
-                        isTruncated = truncated,
-                        totalBytesEstimate = totalBytesEstimate,
-                        isJsonFormatted = true
-                    )
-                } else {
-                    val truncated = src.length > maxDisplayChars || srcTruncatedByDecode
-                    val displayed = if (src.length > maxDisplayChars) {
-                        safeSubstring(src, maxDisplayChars)
-                    } else {
-                        src
-                    }
-                    FormattedBodyResult(
-                        mode = mode,
-                        chunks = splitIntoRenderChunks(displayed),
-                        totalChars = if (srcTruncatedByDecode) totalBytesEstimate else src.length,
-                        displayedChars = displayed.length,
-                        isTruncated = truncated,
-                        totalBytesEstimate = totalBytesEstimate,
-                        isJsonFormatted = false
-                    )
-                }
-            }
-
-            BodyViewMode.TEXT -> {
-                if (isBinary && text.isEmpty()) {
-                    val msg = "(Binary payload: ${formatBytes(totalBytesEstimate.toLong())} — switch to Hex view)"
-                    return FormattedBodyResult(
-                        mode = mode,
-                        chunks = listOf(msg),
-                        totalChars = msg.length,
-                        displayedChars = msg.length,
-                        isTruncated = false,
-                        totalBytesEstimate = totalBytesEstimate
-                    )
-                }
-                val src = text.ifEmpty {
-                    decodeBase64PrefixSafe(base64, maxDisplayChars).first.toString(Charsets.UTF_8)
-                }
-                val srcTruncatedByDecode = text.isEmpty() && totalBytesEstimate > maxDisplayChars
-                val truncated = src.length > maxDisplayChars || srcTruncatedByDecode
-                val displayed = if (src.length > maxDisplayChars) {
-                    safeSubstring(src, maxDisplayChars)
-                } else {
-                    src
-                }
-                FormattedBodyResult(
-                    mode = mode,
-                    chunks = splitIntoRenderChunks(displayed),
-                    totalChars = if (srcTruncatedByDecode) totalBytesEstimate else src.length,
-                    displayedChars = displayed.length,
-                    isTruncated = truncated,
-                    totalBytesEstimate = totalBytesEstimate
-                )
-            }
-
-            BodyViewMode.HEX -> {
-                val effectiveLimit = maxHexBytes.coerceAtMost(MAX_HEX_BYTES)
-                val (bytes, totalBytes) = if (hasBase64) {
-                    decodeBase64PrefixSafe(base64, effectiveLimit)
-                } else {
-                    val prefix = if (text.length > effectiveLimit) safeSubstring(text, effectiveLimit) else text
-                    val encoded = prefix.toByteArray(Charsets.UTF_8)
-                    val capped = if (encoded.size > effectiveLimit) encoded.copyOf(effectiveLimit) else encoded
-                    capped to maxOf(text.length, encoded.size)
-                }
-                val hex = formatHexDump(bytes, maxBytes = effectiveLimit, totalBytes = totalBytes)
-                val truncated = totalBytes > bytes.size
-                FormattedBodyResult(
-                    mode = mode,
-                    chunks = splitIntoRenderChunks(hex),
-                    totalChars = hex.length,
-                    displayedChars = bytes.size,
-                    isTruncated = truncated,
-                    totalBytesEstimate = totalBytes
-                )
-            }
-        }
+        return FormattedBodyResult(splitIntoRenderChunks(page), next)
     }
 
     fun formatBody(
@@ -237,9 +187,9 @@ object BodyFormatter {
      * O(1)-memory check whether a string starts like a JSON object or array
      * without allocating a trimmed copy of the entire string.
      */
-    fun looksLikeJson(raw: String): Boolean {
+    fun looksLikeJson(raw: String, truncated: Boolean = false): Boolean {
         val len = raw.length
-        var i = 0
+        var i = if (raw.startsWith('\uFEFF')) 1 else 0
         while (i < len && raw[i].isWhitespace()) i++
         if (i >= len) return false
         val first = raw[i]
@@ -257,6 +207,7 @@ object BodyFormatter {
             else -> false
         }
         if (!startsValid) return false
+        if (truncated) return true
 
         // For non-truncated payloads (< 512KB), require a matching closing bracket so plain logs
         // such as "[2026-12-11] INFO ..." are not misformatted as JSON.
@@ -280,23 +231,31 @@ object BodyFormatter {
      * unbroken 1MB single line.
      */
     fun prettyPrintJsonFast(raw: String, maxOutputChars: Int = Int.MAX_VALUE): Pair<String, Boolean> {
+        val (page, next) = formatJsonPage(raw, BodyCursor(), maxOutputChars)
+        return page to (next != null)
+    }
+
+    internal fun formatJsonPage(raw: String, cursor: BodyCursor, maxOutputChars: Int): Pair<String, BodyCursor?> {
         val len = raw.length
-        var start = 0
-        while (start < len && raw[start].isWhitespace()) start++
-        if (start >= len) return "(Empty Body)" to false
+        var start = cursor.offset
+        if (start == 0) {
+            if (raw.startsWith('\uFEFF')) start++
+            while (start < len && raw[start].isWhitespace()) start++
+            if (start >= len) return "(Empty Body)" to null
+        }
 
         val initialCap = minOf(maxOf(256, len - start + (len - start) / 4), minOf(maxOutputChars, 256 * 1024))
         val sb = StringBuilder(initialCap)
-        var indent = 0
-        var inString = false
-        var escaped = false
-        var truncated = false
+        var indent = cursor.indent
+        var inString = cursor.inString
+        var escaped = cursor.escaped
 
         var i = start
         while (i < len) {
             if (sb.length >= maxOutputChars && !(sb.isNotEmpty() && Character.isHighSurrogate(sb[sb.length - 1]))) {
-                truncated = true
-                break
+                if (!inString) while (i < len && raw[i].isWhitespace()) i++
+                val next = if (i < len) BodyCursor(i, indent, inString, escaped) else null
+                return sb.toString() to next
             }
             val c = raw[i]
             if (inString) {
@@ -355,7 +314,7 @@ object BodyFormatter {
             i++
         }
 
-        return sb.toString() to truncated
+        return sb.toString() to null
     }
 
     private fun appendIndent(sb: StringBuilder, level: Int) {
@@ -516,7 +475,7 @@ object BodyFormatter {
     fun decodeBase64Safe(base64: String): ByteArray {
         if (base64.isBlank()) return ByteArray(0)
         return try {
-            Base64.decode(base64, Base64.DEFAULT)
+            Base64.getMimeDecoder().decode(base64)
         } catch (_: Exception) {
             ByteArray(0)
         }
@@ -524,7 +483,7 @@ object BodyFormatter {
 
     fun encodeBase64(text: String): String {
         if (text.isEmpty()) return ""
-        return Base64.encodeToString(text.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        return Base64.getEncoder().encodeToString(text.toByteArray(Charsets.UTF_8))
     }
 
     fun formatBytes(bytes: Long): String {
