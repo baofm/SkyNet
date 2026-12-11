@@ -14,7 +14,12 @@ import com.skynet.capture.core.AppDisplayInfo
 import com.skynet.capture.core.AppInfoCache
 import com.skynet.capture.core.BodyFormatter
 import com.skynet.capture.core.CaInstallStatus
+import com.skynet.capture.core.CaptureFilterState
+import com.skynet.capture.core.ContentCategory
 import com.skynet.capture.core.DaemonController
+import com.skynet.capture.core.FilterPreset
+import com.skynet.capture.core.FlowFilterEngine
+import com.skynet.capture.core.ProtocolFilter
 import com.skynet.capture.core.RootManager
 import com.skynet.capture.data.api.DaemonApiClient
 import com.skynet.capture.data.model.BreakpointRule
@@ -60,11 +65,12 @@ data class SkyNetUiState(
     val isBusy: Boolean = false,
 
     // Flows
+    val rawFlows: List<FlowSummary> = emptyList(),
     val flows: List<FlowSummary> = emptyList(),
     val totalFlows: Int = 0,
-    val searchQuery: String = "",
-    val selectedMethod: String = "ALL", // ALL, GET, POST
-    val selectedStatusGroup: String = "ALL", // ALL, 2xx, 4xx, 5xx, err
+    val filterState: CaptureFilterState = CaptureFilterState(),
+    val filterSyntaxWarning: String? = null,
+    val savedFilterPresets: List<FilterPreset> = emptyList(),
 
     // Detail & Replay
     val selectedFlowDetail: FlowDetail? = null,
@@ -119,13 +125,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             blockQuic = prefs.blockQuic,
             portMode = prefs.portMode,
             customPortsText = prefs.customPorts,
-            isFloatingWindowRunning = FloatingWindowService.isRunning.value
+            isFloatingWindowRunning = FloatingWindowService.isRunning.value,
+            savedFilterPresets = prefs.filterPresets
         )
     )
     val uiState: StateFlow<SkyNetUiState> = _uiState.asStateFlow()
 
     private var pollingJob: Job? = null
     private var bypassHotReloadJob: Job? = null
+    private var filterJob: Job? = null
 
     init {
         refreshEnvironmentStatus()
@@ -364,23 +372,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun fetchFlowsOnce() {
         viewModelScope.launch {
-            val s = _uiState.value
-            val methodParam = if (s.selectedMethod == "ALL") "" else s.selectedMethod
-            val statusParam = if (s.selectedStatusGroup == "ALL") "" else s.selectedStatusGroup
             val res = apiClient.getFlows(
                 sinceId = 0L,
-                limit = 200,
-                query = s.searchQuery,
-                method = methodParam,
-                statusGroup = statusParam
+                limit = 1000
             )
             res.onSuccess { data ->
-                _uiState.update {
-                    it.copy(
-                        isDaemonOnline = true,
-                        flows = data.flows,
-                        totalFlows = data.total
-                    )
+                val snapshotFilter = _uiState.value.filterState
+                val filtered = withContext(Dispatchers.Default) {
+                    FlowFilterEngine.filterFlows(data.flows, snapshotFilter) { uid ->
+                        appInfoCache.getAppInfoForUid(uid)
+                    }
+                }
+                var needsRefilter = false
+                _uiState.update { cur ->
+                    if (cur.filterState == snapshotFilter) {
+                        cur.copy(
+                            isDaemonOnline = true,
+                            rawFlows = data.flows,
+                            flows = filtered.flows,
+                            totalFlows = data.total,
+                            filterSyntaxWarning = filtered.syntaxWarning
+                        )
+                    } else {
+                        needsRefilter = true
+                        cur.copy(
+                            isDaemonOnline = true,
+                            rawFlows = data.flows,
+                            totalFlows = data.total
+                        )
+                    }
+                }
+                if (needsRefilter) {
+                    applyFilterStateChange { it }
                 }
                 if (_uiState.value.isCapturing) {
                     CaptureForegroundService.updateCount(appContext, data.total)
@@ -389,26 +412,164 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateSearchQuery(query: String) {
-        _uiState.update { it.copy(searchQuery = query) }
-        fetchFlowsOnce()
+    private fun applyFilterStateChange(transform: (CaptureFilterState) -> CaptureFilterState) {
+        val nextFilter = transform(_uiState.value.filterState)
+        val raw = _uiState.value.rawFlows
+        _uiState.update { it.copy(filterState = nextFilter) }
+        filterJob?.cancel()
+        filterJob = viewModelScope.launch {
+            val filtered = withContext(Dispatchers.Default) {
+                FlowFilterEngine.filterFlows(raw, nextFilter) { uid ->
+                    appInfoCache.getAppInfoForUid(uid)
+                }
+            }
+            _uiState.update {
+                if (it.filterState == nextFilter) {
+                    it.copy(
+                        flows = filtered.flows,
+                        filterSyntaxWarning = filtered.syntaxWarning
+                    )
+                } else {
+                    it
+                }
+            }
+        }
     }
 
-    fun updateMethodFilter(method: String) {
-        _uiState.update { it.copy(selectedMethod = method) }
-        fetchFlowsOnce()
+    fun updateFilterQuery(query: String) {
+        applyFilterStateChange { it.copy(query = query) }
     }
 
-    fun updateStatusFilter(statusGroup: String) {
-        _uiState.update { it.copy(selectedStatusGroup = statusGroup) }
-        fetchFlowsOnce()
+    fun appendFilterQuery(snippet: String) {
+        applyFilterStateChange { cur ->
+            val trimmed = cur.query.trim()
+            val next = if (trimmed.isEmpty()) snippet else "$trimmed $snippet"
+            cur.copy(query = next)
+        }
+    }
+
+    fun updateFilterState(newState: CaptureFilterState) {
+        applyFilterStateChange { newState }
+    }
+
+    fun toggleMethodFilter(method: String) {
+        val upper = method.uppercase()
+        applyFilterStateChange { cur ->
+            val next = cur.methods.toMutableSet()
+            if (!next.add(upper)) next.remove(upper)
+            cur.copy(methods = next)
+        }
+    }
+
+    fun toggleStatusFilter(statusGroup: String) {
+        val lower = statusGroup.lowercase()
+        applyFilterStateChange { cur ->
+            val next = cur.statusGroups.toMutableSet()
+            if (!next.add(lower)) next.remove(lower)
+            cur.copy(statusGroups = next)
+        }
+    }
+
+    fun toggleContentCategory(category: ContentCategory) {
+        applyFilterStateChange { cur ->
+            val next = cur.contentCategories.toMutableSet()
+            if (!next.add(category)) next.remove(category)
+            cur.copy(contentCategories = next)
+        }
+    }
+
+    fun toggleHideAssets() {
+        applyFilterStateChange { it.copy(hideAssets = !it.hideAssets) }
+    }
+
+    fun toggleOnlyRewritten() {
+        applyFilterStateChange { it.copy(onlyRewritten = !it.onlyRewritten) }
+    }
+
+    fun toggleSlowFilter() {
+        applyFilterStateChange { cur ->
+            cur.copy(minDurationMs = if (cur.minDurationMs >= 500L) 0L else 500L)
+        }
+    }
+
+    fun addFocusHost(host: String) {
+        val cleaned = host.trim()
+        if (cleaned.isEmpty()) return
+        applyFilterStateChange { cur ->
+            cur.copy(
+                focusHosts = cur.focusHosts + cleaned,
+                excludeHosts = cur.excludeHosts - cleaned
+            )
+        }
+        showMessage("已聚焦域名: $cleaned")
+    }
+
+    fun removeFocusHost(host: String) {
+        applyFilterStateChange { cur -> cur.copy(focusHosts = cur.focusHosts - host) }
+    }
+
+    fun addExcludeHost(host: String) {
+        val cleaned = host.trim()
+        if (cleaned.isEmpty()) return
+        applyFilterStateChange { cur ->
+            cur.copy(
+                excludeHosts = cur.excludeHosts + cleaned,
+                focusHosts = cur.focusHosts - cleaned
+            )
+        }
+        showMessage("已隐藏域名: $cleaned")
+    }
+
+    fun removeExcludeHost(host: String) {
+        applyFilterStateChange { cur -> cur.copy(excludeHosts = cur.excludeHosts - host) }
+    }
+
+    fun focusOnlyAppUid(uid: Int, appName: String) {
+        applyFilterStateChange { cur ->
+            cur.copy(selectedAppUids = setOf(uid))
+        }
+        showMessage("仅显示应用: $appName")
+    }
+
+    fun removeFilterAppUid(uid: Int) {
+        applyFilterStateChange { cur -> cur.copy(selectedAppUids = cur.selectedAppUids - uid) }
+    }
+
+    fun resetCaptureFilters() {
+        applyFilterStateChange { CaptureFilterState() }
+    }
+
+    fun applyFilterPreset(preset: FilterPreset) {
+        applyFilterStateChange { CaptureFilterState.fromPreset(preset) }
+        showMessage("已应用预设: ${preset.name}")
+    }
+
+    fun saveCurrentFilterAsPreset(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        val cur = _uiState.value.filterState
+        val newPreset = cur.toPreset(
+            id = "custom_${System.currentTimeMillis()}",
+            name = trimmed
+        )
+        val updated = _uiState.value.savedFilterPresets + newPreset
+        prefs.filterPresets = updated
+        _uiState.update { it.copy(savedFilterPresets = updated) }
+        showMessage("已保存过滤预设: $trimmed")
+    }
+
+    fun deleteFilterPreset(presetId: String) {
+        val updated = _uiState.value.savedFilterPresets.filterNot { it.id == presetId }
+        prefs.filterPresets = updated
+        _uiState.update { it.copy(savedFilterPresets = updated) }
+        showMessage("已删除预设")
     }
 
     fun clearFlows() {
         viewModelScope.launch {
             val res = apiClient.clearFlows()
             res.onSuccess {
-                _uiState.update { s -> s.copy(flows = emptyList(), totalFlows = 0) }
+                _uiState.update { s -> s.copy(rawFlows = emptyList(), flows = emptyList(), totalFlows = 0) }
                 if (_uiState.value.isCapturing) {
                     CaptureForegroundService.updateCount(appContext, 0)
                 }

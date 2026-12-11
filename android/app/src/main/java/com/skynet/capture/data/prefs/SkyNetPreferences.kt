@@ -2,10 +2,17 @@ package com.skynet.capture.data.prefs
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.skynet.capture.core.FilterPreset
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 class SkyNetPreferences(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
 
     companion object {
         private const val PREFS_NAME = "skynet_prefs"
@@ -16,6 +23,7 @@ class SkyNetPreferences(context: Context) {
         private const val KEY_SHOW_SYSTEM_APPS = "show_system_apps"
         private const val KEY_PORT_MODE = "port_mode"
         private const val KEY_CUSTOM_PORTS = "custom_ports"
+        private const val KEY_FILTER_PRESETS = "capture_filter_presets"
 
         const val DEFAULT_PORT_MODE = "standard"
         const val DEFAULT_CUSTOM_PORTS = "80,443,8080,8443"
@@ -73,4 +81,14 @@ class SkyNetPreferences(context: Context) {
     var customPorts: String
         get() = prefs.getString(KEY_CUSTOM_PORTS, DEFAULT_CUSTOM_PORTS) ?: DEFAULT_CUSTOM_PORTS
         set(value) = prefs.edit().putString(KEY_CUSTOM_PORTS, value).apply()
+
+    var filterPresets: List<FilterPreset>
+        get() {
+            val raw = prefs.getString(KEY_FILTER_PRESETS, null) ?: return emptyList()
+            return runCatching { json.decodeFromString<List<FilterPreset>>(raw) }.getOrDefault(emptyList())
+        }
+        set(value) {
+            val encoded = runCatching { json.encodeToString(value) }.getOrNull() ?: return
+            prefs.edit().putString(KEY_FILTER_PRESETS, encoded).apply()
+        }
 }

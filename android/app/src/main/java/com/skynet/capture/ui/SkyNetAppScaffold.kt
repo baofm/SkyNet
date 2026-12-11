@@ -159,9 +159,25 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
                     state = state,
                     appInfoCache = viewModel.appInfoCache,
                     onToggleCapture = { viewModel.toggleCapture() },
-                    onSearchChange = { viewModel.updateSearchQuery(it) },
-                    onMethodFilterChange = { viewModel.updateMethodFilter(it) },
-                    onStatusFilterChange = { viewModel.updateStatusFilter(it) },
+                    onFilterQueryChange = { viewModel.updateFilterQuery(it) },
+                    onAppendFilterQuery = { viewModel.appendFilterQuery(it) },
+                    onUpdateFilterState = { viewModel.updateFilterState(it) },
+                    onToggleMethodFilter = { viewModel.toggleMethodFilter(it) },
+                    onToggleStatusFilter = { viewModel.toggleStatusFilter(it) },
+                    onToggleContentCategory = { viewModel.toggleContentCategory(it) },
+                    onToggleHideAssets = { viewModel.toggleHideAssets() },
+                    onToggleOnlyRewritten = { viewModel.toggleOnlyRewritten() },
+                    onToggleSlowFilter = { viewModel.toggleSlowFilter() },
+                    onFocusHost = { viewModel.addFocusHost(it) },
+                    onRemoveFocusHost = { viewModel.removeFocusHost(it) },
+                    onExcludeHost = { viewModel.addExcludeHost(it) },
+                    onRemoveExcludeHost = { viewModel.removeExcludeHost(it) },
+                    onFocusAppUid = { uid, name -> viewModel.focusOnlyAppUid(uid, name) },
+                    onRemoveFilterAppUid = { viewModel.removeFilterAppUid(it) },
+                    onResetFilters = { viewModel.resetCaptureFilters() },
+                    onApplyPreset = { viewModel.applyFilterPreset(it) },
+                    onSavePreset = { viewModel.saveCurrentFilterAsPreset(it) },
+                    onDeletePreset = { viewModel.deleteFilterPreset(it) },
                     onClearFlows = { viewModel.clearFlows() },
                     onExportHar = {
                         viewModel.exportHar { shareIntent: Intent ->
@@ -171,7 +187,10 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
                     onRefresh = { viewModel.refreshDaemonHealth() },
                     onFlowClick = { id -> viewModel.openFlowDetail(id) },
                     onToggleFloatingWindow = handleToggleFloatingWindow,
-                    onOpenPendingBreakpoint = { showBreakpointDialog = true }
+                    onOpenPendingBreakpoint = { showBreakpointDialog = true },
+                    onShowToast = { msg ->
+                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                    }
                 )
                 1 -> RulesScreen(
                     state = state,

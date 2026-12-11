@@ -1,18 +1,25 @@
 package com.skynet.capture.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,34 +28,57 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Android
+import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,6 +86,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.skynet.capture.core.AppInfoCache
 import com.skynet.capture.core.BodyFormatter
+import com.skynet.capture.core.CaptureFilterState
+import com.skynet.capture.core.ContentCategory
+import com.skynet.capture.core.FilterPreset
+import com.skynet.capture.core.FlowFilterEngine
+import com.skynet.capture.core.ProtocolFilter
 import com.skynet.capture.data.model.FlowSummary
 import com.skynet.capture.ui.SkyNetUiState
 
@@ -65,26 +100,54 @@ fun CaptureScreen(
     state: SkyNetUiState,
     appInfoCache: AppInfoCache,
     onToggleCapture: () -> Unit,
-    onSearchChange: (String) -> Unit,
-    onMethodFilterChange: (String) -> Unit,
-    onStatusFilterChange: (String) -> Unit,
+    onFilterQueryChange: (String) -> Unit,
+    onAppendFilterQuery: (String) -> Unit,
+    onUpdateFilterState: (CaptureFilterState) -> Unit,
+    onToggleMethodFilter: (String) -> Unit,
+    onToggleStatusFilter: (String) -> Unit,
+    onToggleContentCategory: (ContentCategory) -> Unit,
+    onToggleHideAssets: () -> Unit,
+    onToggleOnlyRewritten: () -> Unit,
+    onToggleSlowFilter: () -> Unit,
+    onFocusHost: (String) -> Unit,
+    onRemoveFocusHost: (String) -> Unit,
+    onExcludeHost: (String) -> Unit,
+    onRemoveExcludeHost: (String) -> Unit,
+    onFocusAppUid: (Int, String) -> Unit,
+    onRemoveFilterAppUid: (Int) -> Unit,
+    onResetFilters: () -> Unit,
+    onApplyPreset: (FilterPreset) -> Unit,
+    onSavePreset: (String) -> Unit,
+    onDeletePreset: (String) -> Unit,
     onClearFlows: () -> Unit,
     onExportHar: () -> Unit,
     onRefresh: () -> Unit,
     onFlowClick: (Long) -> Unit,
     onToggleFloatingWindow: () -> Unit,
-    onOpenPendingBreakpoint: () -> Unit
+    onOpenPendingBreakpoint: () -> Unit,
+    onShowToast: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    val filter = state.filterState
+    var showAdvancedSheet by remember { mutableStateOf(false) }
+    var showSyntaxHelp by remember { mutableStateOf(false) }
+    var longPressedFlow by remember { mutableStateOf<FlowSummary?>(null) }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Column {
                         Text("SkyNet 抓包", fontWeight = FontWeight.SemiBold)
+                        val countDesc = if (filter.hasActiveFilters) {
+                            "筛选 ${state.flows.size} / ${state.rawFlows.size} 条"
+                        } else {
+                            "${state.totalFlows} 条"
+                        }
                         val statusText = when {
                             !state.isDaemonOnline -> "Daemon 未连接"
-                            state.isCapturing -> "抓包中 · ${state.totalFlows} 条 (${state.captureMode})"
-                            else -> "已就绪 · ${state.totalFlows} 条"
+                            state.isCapturing -> "抓包中 · $countDesc (${state.captureMode})"
+                            else -> "已就绪 · $countDesc"
                         }
                         Text(
                             text = statusText,
@@ -109,7 +172,7 @@ fun CaptureScreen(
                     IconButton(onClick = onClearFlows, enabled = state.isDaemonOnline) {
                         Icon(Icons.Default.DeleteSweep, contentDescription = "清空记录")
                     }
-                    IconButton(onClick = onExportHar, enabled = state.isDaemonOnline && state.flows.isNotEmpty()) {
+                    IconButton(onClick = onExportHar, enabled = state.isDaemonOnline && state.rawFlows.isNotEmpty()) {
                         Icon(Icons.Default.Download, contentDescription = "导出 HAR")
                     }
                 }
@@ -146,55 +209,168 @@ fun CaptureScreen(
                 )
             }
 
-            // Search box
+            // Search & Expression Filter Box (Charles + mitmproxy style)
             OutlinedTextField(
-                value = state.searchQuery,
-                onValueChange = onSearchChange,
+                value = filter.query,
+                onValueChange = onFilterQueryChange,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                placeholder = { Text("搜索 URL / Host / Path...") },
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                placeholder = {
+                    Text(
+                        text = if (filter.useRegex) "正则过滤 URL / Host / Path..."
+                        else "过滤 URL / ~d 域名 / ~t json / !~a / -排除",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = {
-                    if (state.searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { onSearchChange("") }) {
-                            Icon(Icons.Default.Clear, contentDescription = "清除")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (filter.query.isNotEmpty()) {
+                            IconButton(
+                                onClick = { onFilterQueryChange("") },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Clear,
+                                    contentDescription = "清除",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { showSyntaxHelp = true },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.HelpOutline,
+                                contentDescription = "过滤语法",
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { showAdvancedSheet = true },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            val advCount = filter.activeAdvancedCount
+                            if (advCount > 0) {
+                                BadgedBox(badge = { Badge { Text("$advCount") } }) {
+                                    Icon(
+                                        Icons.Default.FilterList,
+                                        contentDescription = "高级筛选",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            } else {
+                                Icon(
+                                    Icons.Default.FilterList,
+                                    contentDescription = "高级筛选"
+                                )
+                            }
                         }
                     }
                 },
                 singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                 shape = RoundedCornerShape(12.dp)
             )
 
-            // Quick Filter Chips
+            if (!state.filterSyntaxWarning.isNullOrBlank()) {
+                Text(
+                    text = state.filterSyntaxWarning,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFD97706),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 1.dp)
+                )
+            }
+
+            // Quick Filter Chips Row (most frequently used Charles / mitmproxy / DevTools filters)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                listOf("ALL", "GET", "POST").forEach { m ->
+                FilterChip(
+                    selected = filter.hideAssets,
+                    onClick = onToggleHideAssets,
+                    label = { Text("去静态 !~a") }
+                )
+                FilterChip(
+                    selected = ContentCategory.JSON in filter.contentCategories,
+                    onClick = { onToggleContentCategory(ContentCategory.JSON) },
+                    label = { Text("JSON") }
+                )
+                FilterChip(
+                    selected = ContentCategory.HTML_XML in filter.contentCategories,
+                    onClick = { onToggleContentCategory(ContentCategory.HTML_XML) },
+                    label = { Text("HTML") }
+                )
+                FilterChip(
+                    selected = ContentCategory.IMAGE in filter.contentCategories,
+                    onClick = { onToggleContentCategory(ContentCategory.IMAGE) },
+                    label = { Text("图片") }
+                )
+                FilterChip(
+                    selected = ContentCategory.WS in filter.contentCategories,
+                    onClick = { onToggleContentCategory(ContentCategory.WS) },
+                    label = { Text("WS") }
+                )
+
+                Spacer(modifier = Modifier.width(2.dp))
+
+                listOf("GET", "POST", "PUT", "DELETE").forEach { m ->
                     FilterChip(
-                        selected = state.selectedMethod == m,
-                        onClick = { onMethodFilterChange(m) },
-                        label = { Text(if (m == "ALL") "全部方法" else m) }
+                        selected = m in filter.methods,
+                        onClick = { onToggleMethodFilter(m) },
+                        label = { Text(m) }
                     )
                 }
-                Spacer(modifier = Modifier.width(4.dp))
+
+                Spacer(modifier = Modifier.width(2.dp))
+
                 listOf(
-                    "ALL" to "全部状态",
                     "2xx" to "2xx",
+                    "3xx" to "3xx",
                     "4xx" to "4xx",
                     "5xx" to "5xx",
                     "err" to "ERR"
                 ).forEach { (key, label) ->
                     FilterChip(
-                        selected = state.selectedStatusGroup == key,
-                        onClick = { onStatusFilterChange(key) },
+                        selected = key in filter.statusGroups,
+                        onClick = { onToggleStatusFilter(key) },
                         label = { Text(label) }
                     )
                 }
+
+                FilterChip(
+                    selected = filter.minDurationMs >= 500L,
+                    onClick = onToggleSlowFilter,
+                    label = { Text("慢>500ms") }
+                )
+                FilterChip(
+                    selected = filter.onlyRewritten,
+                    onClick = onToggleOnlyRewritten,
+                    label = { Text("RW/Mock") }
+                )
+            }
+
+            // Active Filter Summary & Removable Chips (Focus / Exclude / App / Modes)
+            if (filter.hasActiveFilters) {
+                ActiveFilterSummaryBar(
+                    matchedCount = state.flows.size,
+                    totalCount = state.rawFlows.size,
+                    filter = filter,
+                    appInfoCache = appInfoCache,
+                    onRemoveFocusHost = onRemoveFocusHost,
+                    onRemoveExcludeHost = onRemoveExcludeHost,
+                    onRemoveAppUid = onRemoveFilterAppUid,
+                    onUpdateFilter = onUpdateFilterState,
+                    onReset = onResetFilters
+                )
             }
 
             HorizontalDivider()
@@ -204,19 +380,33 @@ fun CaptureScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(horizontal = 24.dp)
+                    ) {
                         Text(
-                            text = if (state.isCapturing) "等待网络流量..." else "暂无抓包记录",
+                            text = when {
+                                filter.hasActiveFilters && state.rawFlows.isNotEmpty() ->
+                                    "当前过滤条件下无匹配请求（共 ${state.rawFlows.size} 条）"
+                                state.isCapturing -> "等待网络流量..."
+                                else -> "暂无抓包记录"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = if (!state.isDaemonOnline) "请先在「工具与设置」中启动 Daemon 或直接点击右下角开始抓包"
-                            else "点击右下角「开始抓包」捕获目标应用 HTTP/HTTPS 请求",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        if (filter.hasActiveFilters && state.rawFlows.isNotEmpty()) {
+                            OutlinedButton(onClick = onResetFilters) {
+                                Text("重置全部过滤条件")
+                            }
+                        } else {
+                            Text(
+                                text = if (!state.isDaemonOnline) "请先在「工具与设置」中启动 Daemon 或直接点击右下角开始抓包"
+                                else "点击右下角「开始抓包」捕获目标应用 HTTP/HTTPS 请求",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             } else {
@@ -228,7 +418,9 @@ fun CaptureScreen(
                         FlowListItem(
                             flow = flow,
                             appInfoCache = appInfoCache,
-                            onClick = { onFlowClick(flow.id) }
+                            isFocusedHost = flow.host in filter.focusHosts,
+                            onClick = { onFlowClick(flow.id) },
+                            onLongClick = { longPressedFlow = flow }
                         )
                         HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.surfaceVariant)
                     }
@@ -236,20 +428,197 @@ fun CaptureScreen(
             }
         }
     }
+
+    if (showAdvancedSheet) {
+        AdvancedFilterSheet(
+            filterState = filter,
+            rawFlows = state.rawFlows,
+            savedPresets = state.savedFilterPresets,
+            appInfoCache = appInfoCache,
+            onUpdateFilter = onUpdateFilterState,
+            onReset = onResetFilters,
+            onApplyPreset = { preset ->
+                onApplyPreset(preset)
+                showAdvancedSheet = false
+            },
+            onSavePreset = onSavePreset,
+            onDeletePreset = onDeletePreset,
+            onDismiss = { showAdvancedSheet = false }
+        )
+    }
+
+    if (showSyntaxHelp) {
+        FilterSyntaxHelpDialog(
+            onInsertExample = { snippet ->
+                onAppendFilterQuery(snippet)
+                showSyntaxHelp = false
+            },
+            onDismiss = { showSyntaxHelp = false }
+        )
+    }
+
+    val targetFlow = longPressedFlow
+    if (targetFlow != null) {
+        val targetApp = remember(targetFlow.uid) { appInfoCache.getAppInfoForUid(targetFlow.uid) }
+        val isFocused = targetFlow.host in filter.focusHosts
+        FlowQuickFilterDialog(
+            flow = targetFlow,
+            appName = targetApp.appName,
+            isFocused = isFocused,
+            onDismiss = { longPressedFlow = null },
+            onToggleFocusHost = {
+                if (isFocused) onRemoveFocusHost(targetFlow.host)
+                else onFocusHost(targetFlow.host)
+                longPressedFlow = null
+            },
+            onExcludeHost = {
+                onExcludeHost(targetFlow.host)
+                longPressedFlow = null
+            },
+            onFocusApp = {
+                onFocusAppUid(targetFlow.uid, targetApp.appName)
+                longPressedFlow = null
+            },
+            onFilterPathPrefix = {
+                val cleanPath = targetFlow.path.substringBefore('?')
+                val prefix = cleanPath.substringBeforeLast('/').ifBlank { cleanPath }
+                if (prefix.isNotBlank()) {
+                    onAppendFilterQuery("~u $prefix")
+                }
+                longPressedFlow = null
+            },
+            onCopyUrl = {
+                runCatching {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("URL", targetFlow.url))
+                }
+                onShowToast("已复制 URL")
+                longPressedFlow = null
+            }
+        )
+    }
 }
 
+@Composable
+private fun ActiveFilterSummaryBar(
+    matchedCount: Int,
+    totalCount: Int,
+    filter: CaptureFilterState,
+    appInfoCache: AppInfoCache,
+    onRemoveFocusHost: (String) -> Unit,
+    onRemoveExcludeHost: (String) -> Unit,
+    onRemoveAppUid: (Int) -> Unit,
+    onUpdateFilter: (CaptureFilterState) -> Unit,
+    onReset: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f))
+            .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = "$matchedCount/$totalCount",
+            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (filter.invertMatch) {
+                RemovableTinyChip("反向过滤") { onUpdateFilter(filter.copy(invertMatch = false)) }
+            }
+            if (filter.useRegex) {
+                RemovableTinyChip("正则") { onUpdateFilter(filter.copy(useRegex = false)) }
+            }
+            if (filter.protocolFilter != ProtocolFilter.ALL) {
+                RemovableTinyChip(filter.protocolFilter.label) {
+                    onUpdateFilter(filter.copy(protocolFilter = ProtocolFilter.ALL))
+                }
+            }
+            if (filter.minDurationMs > 0L) {
+                RemovableTinyChip("耗时≥${filter.minDurationMs}ms") {
+                    onUpdateFilter(filter.copy(minDurationMs = 0L))
+                }
+            }
+            if (filter.minResponseBytes > 0L) {
+                RemovableTinyChip("响应≥${BodyFormatter.formatBytes(filter.minResponseBytes)}") {
+                    onUpdateFilter(filter.copy(minResponseBytes = 0L))
+                }
+            }
+            filter.focusHosts.forEach { host ->
+                RemovableTinyChip("聚焦: $host") { onRemoveFocusHost(host) }
+            }
+            filter.excludeHosts.forEach { host ->
+                RemovableTinyChip("排除: $host") { onRemoveExcludeHost(host) }
+            }
+            filter.selectedAppUids.forEach { uid ->
+                val appName = remember(uid) { appInfoCache.getAppInfoForUid(uid).appName }
+                RemovableTinyChip("App: $appName") { onRemoveAppUid(uid) }
+            }
+        }
+        TextButton(
+            onClick = onReset,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+        ) {
+            Text("重置", fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun RemovableTinyChip(label: String, onRemove: () -> Unit) {
+    InputChip(
+        selected = true,
+        onClick = onRemove,
+        label = { Text(label, maxLines = 1, fontSize = 11.sp) },
+        trailingIcon = {
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "移除",
+                modifier = Modifier.size(14.dp)
+            )
+        }
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FlowListItem(
     flow: FlowSummary,
     appInfoCache: AppInfoCache,
-    onClick: () -> Unit
+    isFocusedHost: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
 ) {
     val appInfo = remember(flow.uid) { appInfoCache.getAppInfoForUid(flow.uid) }
+    val categoryTag = remember(flow.id, flow.contentType, flow.path, flow.protocol, flow.wsFrameCount) {
+        when (FlowFilterEngine.classifyContentCategory(flow)) {
+            ContentCategory.JSON -> "JSON"
+            ContentCategory.HTML_XML -> "HTML"
+            ContentCategory.JS_CSS -> "ASSET"
+            ContentCategory.IMAGE -> "IMG"
+            ContentCategory.MEDIA -> "MEDIA"
+            ContentCategory.WS -> null
+            ContentCategory.BINARY -> "BIN"
+            ContentCategory.TEXT -> null
+        }
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -285,7 +654,7 @@ private fun FlowListItem(
             // Top Row: Method Pill + Status Badge + v1.1 Badges + Host
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 MethodPill(method = flow.method)
                 StatusBadge(status = flow.status, error = flow.error)
@@ -304,10 +673,7 @@ private fun FlowListItem(
                         )
                     }
                 }
-                if (flow.protocol.equals("WS", ignoreCase = true) ||
-                    flow.protocol.equals("WSS", ignoreCase = true) ||
-                    flow.wsFrameCount > 0
-                ) {
+                if (FlowFilterEngine.isWebSocket(flow)) {
                     Surface(
                         color = Color(0xFF0891B2).copy(alpha = 0.16f),
                         shape = RoundedCornerShape(4.dp)
@@ -320,6 +686,27 @@ private fun FlowListItem(
                             modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                         )
                     }
+                } else if (categoryTag != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(4.dp)
+                    ) {
+                        Text(
+                            text = categoryTag,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.5.dp)
+                        )
+                    }
+                }
+                if (isFocusedHost) {
+                    Icon(
+                        imageVector = Icons.Default.CenterFocusStrong,
+                        contentDescription = "已聚焦",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(13.dp)
+                    )
                 }
                 Text(
                     text = flow.host.ifBlank { flow.url },
@@ -367,6 +754,687 @@ private fun FlowListItem(
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun AdvancedFilterSheet(
+    filterState: CaptureFilterState,
+    rawFlows: List<FlowSummary>,
+    savedPresets: List<FilterPreset>,
+    appInfoCache: AppInfoCache,
+    onUpdateFilter: (CaptureFilterState) -> Unit,
+    onReset: () -> Unit,
+    onApplyPreset: (FilterPreset) -> Unit,
+    onSavePreset: (String) -> Unit,
+    onDeletePreset: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var hostInput by remember { mutableStateOf("") }
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+
+    val topHosts = remember(rawFlows) {
+        rawFlows
+            .asSequence()
+            .map { it.host.trim() }
+            .filter { it.isNotEmpty() }
+            .groupingBy { it }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .take(12)
+            .map { it.key to it.value }
+    }
+
+    val capturedApps = remember(rawFlows) {
+        rawFlows
+            .groupingBy { it.uid }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .map { (uid, count) ->
+                val info = appInfoCache.getAppInfoForUid(uid)
+                Triple(uid, info.appName, count)
+            }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "高级过滤（Charles / mitmproxy）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row {
+                    TextButton(onClick = onReset) { Text("重置") }
+                    TextButton(onClick = onDismiss) { Text("完成") }
+                }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 540.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                // 1. Presets
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SectionTitle("快捷过滤预设 (Presets)")
+                        TextButton(
+                            onClick = { showSavePresetDialog = true },
+                            enabled = filterState.hasActiveFilters,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.BookmarkAdd,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("保存当前", fontSize = 12.sp)
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FlowFilterEngine.BUILT_IN_PRESETS.forEach { preset ->
+                            OutlinedButton(
+                                onClick = { onApplyPreset(preset) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(preset.name, fontSize = 12.sp)
+                            }
+                        }
+                        savedPresets.forEach { preset ->
+                            InputChip(
+                                selected = false,
+                                onClick = { onApplyPreset(preset) },
+                                label = { Text(preset.name, fontSize = 12.sp) },
+                                trailingIcon = {
+                                    IconButton(
+                                        onClick = { onDeletePreset(preset.id) },
+                                        modifier = Modifier.size(18.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = "删除预设",
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // 2. Focus & Exclude Hosts (Charles style)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionTitle("域名聚焦 / 排除（Charles Focus / Exclude）")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = hostInput,
+                            onValueChange = { hostInput = it },
+                            placeholder = { Text("输入域名或通配符，如 *.api.com", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val h = hostInput.trim()
+                                if (h.isNotEmpty()) {
+                                    onUpdateFilter(
+                                        filterState.copy(
+                                            focusHosts = filterState.focusHosts + h,
+                                            excludeHosts = filterState.excludeHosts - h
+                                        )
+                                    )
+                                    hostInput = ""
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("聚焦", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val h = hostInput.trim()
+                                if (h.isNotEmpty()) {
+                                    onUpdateFilter(
+                                        filterState.copy(
+                                            excludeHosts = filterState.excludeHosts + h,
+                                            focusHosts = filterState.focusHosts - h
+                                        )
+                                    )
+                                    hostInput = ""
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("排除", fontSize = 12.sp)
+                        }
+                    }
+
+                    if (filterState.focusHosts.isNotEmpty() || filterState.excludeHosts.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            filterState.focusHosts.forEach { host ->
+                                RemovableTinyChip("聚焦: $host") {
+                                    onUpdateFilter(filterState.copy(focusHosts = filterState.focusHosts - host))
+                                }
+                            }
+                            filterState.excludeHosts.forEach { host ->
+                                RemovableTinyChip("排除: $host") {
+                                    onUpdateFilter(filterState.copy(excludeHosts = filterState.excludeHosts - host))
+                                }
+                            }
+                        }
+                    }
+
+                    if (topHosts.isNotEmpty()) {
+                        Text(
+                            text = "当前捕获热门域名（快捷聚焦 / 隐藏）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            topHosts.forEach { (host, count) ->
+                                val focused = host in filterState.focusHosts
+                                val excluded = host in filterState.excludeHosts
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                            RoundedCornerShape(8.dp)
+                                        )
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "$host ($count)",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        modifier = Modifier.size(30.dp),
+                                        onClick = {
+                                            onUpdateFilter(
+                                                if (focused) {
+                                                    filterState.copy(focusHosts = filterState.focusHosts - host)
+                                                } else {
+                                                    filterState.copy(
+                                                        focusHosts = filterState.focusHosts + host,
+                                                        excludeHosts = filterState.excludeHosts - host
+                                                    )
+                                                }
+                                            )
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.CenterFocusStrong,
+                                            contentDescription = "聚焦域名",
+                                            modifier = Modifier.size(17.dp),
+                                            tint = if (focused) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(
+                                        modifier = Modifier.size(30.dp),
+                                        onClick = {
+                                            onUpdateFilter(
+                                                if (excluded) {
+                                                    filterState.copy(excludeHosts = filterState.excludeHosts - host)
+                                                } else {
+                                                    filterState.copy(
+                                                        excludeHosts = filterState.excludeHosts + host,
+                                                        focusHosts = filterState.focusHosts - host
+                                                    )
+                                                }
+                                            )
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.VisibilityOff,
+                                            contentDescription = "隐藏域名",
+                                            modifier = Modifier.size(17.dp),
+                                            tint = if (excluded) MaterialTheme.colorScheme.error
+                                            else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Captured Apps Filter
+                if (capturedApps.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SectionTitle("按应用筛选（当前列表）")
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            capturedApps.forEach { (uid, name, count) ->
+                                val selected = uid in filterState.selectedAppUids
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        val next = filterState.selectedAppUids.toMutableSet()
+                                        if (!next.add(uid)) next.remove(uid)
+                                        onUpdateFilter(filterState.copy(selectedAppUids = next))
+                                    },
+                                    label = { Text("$name ($count)", fontSize = 12.sp) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 4. Methods
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionTitle("HTTP 方法（多选，不选即全部）")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS").forEach { m ->
+                            val selected = m in filterState.methods
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    val next = filterState.methods.toMutableSet()
+                                    if (!next.add(m)) next.remove(m)
+                                    onUpdateFilter(filterState.copy(methods = next))
+                                },
+                                label = { Text(m) }
+                            )
+                        }
+                    }
+                }
+
+                // 5. Status Codes
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionTitle("状态码分组（多选）")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf("2xx" to "2xx 成功", "3xx" to "3xx 重定向", "4xx" to "4xx 客户端错", "5xx" to "5xx 服务端错", "err" to "ERR 网络错")
+                            .forEach { (key, label) ->
+                                val selected = key in filterState.statusGroups
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        val next = filterState.statusGroups.toMutableSet()
+                                        if (!next.add(key)) next.remove(key)
+                                        onUpdateFilter(filterState.copy(statusGroups = next))
+                                    },
+                                    label = { Text(label) }
+                                )
+                            }
+                    }
+                }
+
+                // 6. Content Types
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionTitle("内容类型 (Content-Type)")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ContentCategory.entries.forEach { cat ->
+                            val selected = cat in filterState.contentCategories
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    val next = filterState.contentCategories.toMutableSet()
+                                    if (!next.add(cat)) next.remove(cat)
+                                    onUpdateFilter(filterState.copy(contentCategories = next))
+                                },
+                                label = { Text(cat.label) }
+                            )
+                        }
+                    }
+                }
+
+                // 7. Protocol
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionTitle("协议类型")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ProtocolFilter.entries.forEach { proto ->
+                            FilterChip(
+                                selected = filterState.protocolFilter == proto,
+                                onClick = { onUpdateFilter(filterState.copy(protocolFilter = proto)) },
+                                label = { Text(proto.label) }
+                            )
+                        }
+                    }
+                }
+
+                // 8. Duration & Size Thresholds
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionTitle("最小耗时阈值（排查慢请求）")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(0L to "不限", 200L to ">200ms", 500L to ">500ms", 1000L to ">1s", 3000L to ">3s")
+                            .forEach { (ms, label) ->
+                                FilterChip(
+                                    selected = filterState.minDurationMs == ms,
+                                    onClick = { onUpdateFilter(filterState.copy(minDurationMs = ms)) },
+                                    label = { Text(label) }
+                                )
+                            }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionTitle("最小响应体大小")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(
+                            0L to "不限",
+                            10L * 1024L to ">10KB",
+                            100L * 1024L to ">100KB",
+                            500L * 1024L to ">500KB"
+                        ).forEach { (bytes, label) ->
+                            FilterChip(
+                                selected = filterState.minResponseBytes == bytes,
+                                onClick = { onUpdateFilter(filterState.copy(minResponseBytes = bytes)) },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                }
+
+                // 9. Switches
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    SectionTitle("过滤选项开关")
+                    FilterSwitchRow(
+                        title = "隐藏静态资源 (!~a)",
+                        subtitle = "屏蔽图片、JS、CSS、字体、音视频等静态文件",
+                        checked = filterState.hideAssets,
+                        onCheckedChange = { onUpdateFilter(filterState.copy(hideAssets = it)) }
+                    )
+                    FilterSwitchRow(
+                        title = "仅显示命中 Rewrite / Mock 的请求",
+                        subtitle = "快速核对本地重写与 Mock 规则是否生效",
+                        checked = filterState.onlyRewritten,
+                        onCheckedChange = { onUpdateFilter(filterState.copy(onlyRewritten = it)) }
+                    )
+                    FilterSwitchRow(
+                        title = "搜索框正则模式 (Regex)",
+                        subtitle = "将普通搜索词直接按正则表达式匹配",
+                        checked = filterState.useRegex,
+                        onCheckedChange = { onUpdateFilter(filterState.copy(useRegex = it)) }
+                    )
+                    FilterSwitchRow(
+                        title = "反向过滤 (Invert Match)",
+                        subtitle = "仅显示不满足以上条件的请求（排查排除项）",
+                        checked = filterState.invertMatch,
+                        onCheckedChange = { onUpdateFilter(filterState.copy(invertMatch = it)) }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showSavePresetDialog) {
+        var presetName by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showSavePresetDialog = false },
+            title = { Text("保存为过滤预设") },
+            text = {
+                OutlinedTextField(
+                    value = presetName,
+                    onValueChange = { presetName = it },
+                    label = { Text("预设名称") },
+                    placeholder = { Text("例如：支付接口调试") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSavePreset(presetName)
+                        showSavePresetDialog = false
+                    },
+                    enabled = presetName.isNotBlank()
+                ) {
+                    Text("保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSavePresetDialog = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary
+    )
+}
+
+@Composable
+private fun FilterSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(text = title, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun FilterSyntaxHelpDialog(
+    onInsertExample: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("过滤语法速查（点击示例填入）") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "兼容 mitmproxy（~d / ~u / ~m / ~c / ~t / !~a）与 Charles/DevTools（host: / status: / -排除）语法：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowFilterEngine.SYNTAX_HELP_ITEMS.forEach { item ->
+                    Surface(
+                        onClick = { onInsertExample(item.example) },
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = item.syntax,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "点此填入",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.tertiary
+                                )
+                            }
+                            Text(
+                                text = item.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
+    )
+}
+
+@Composable
+private fun FlowQuickFilterDialog(
+    flow: FlowSummary,
+    appName: String,
+    isFocused: Boolean,
+    onDismiss: () -> Unit,
+    onToggleFocusHost: () -> Unit,
+    onExcludeHost: () -> Unit,
+    onFocusApp: () -> Unit,
+    onFilterPathPrefix: () -> Unit,
+    onCopyUrl: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("快捷过滤", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = "${flow.method} ${flow.host}${flow.path}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (flow.host.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = onToggleFocusHost,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.CenterFocusStrong, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isFocused) "取消聚焦域名: ${flow.host}" else "聚焦此域名 (Focus): ${flow.host}",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onExcludeHost,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.VisibilityOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "隐藏此域名 (Exclude): ${flow.host}",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = onFocusApp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Android, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("仅看此应用: $appName", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onFilterPathPrefix,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.FilterList, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("按路径前缀过滤", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onCopyUrl,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("复制完整 URL")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
+    )
 }
 
 @Composable
