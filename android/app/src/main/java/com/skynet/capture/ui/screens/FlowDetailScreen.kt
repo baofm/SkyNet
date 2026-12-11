@@ -28,7 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.ContentCopy
+import com.skynet.capture.ui.theme.SkyNetIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -150,7 +150,7 @@ fun FlowDetailScreen(
                             }
                         }
                     ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "复制 cURL")
+                        Icon(SkyNetIcons.ContentCopy, contentDescription = "复制 cURL")
                     }
                     IconButton(onClick = { showReplayDialog = true }) {
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "重放请求")
@@ -493,7 +493,7 @@ private fun MessageTab(
                         }
                     ) {
                         Icon(
-                            imageVector = Icons.Default.ContentCopy,
+                            imageVector = SkyNetIcons.ContentCopy,
                             contentDescription = "复制 Body",
                             modifier = Modifier.size(16.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant

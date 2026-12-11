@@ -9,10 +9,8 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.NetworkCheck
-import androidx.compose.material.icons.filled.Tune
+import com.skynet.capture.ui.theme.SkyNetIcons
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
@@ -78,9 +76,11 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
         }
     }
 
-    LaunchedEffect(currentTab) {
-        if (currentTab == 1 && state.isDaemonOnline) {
-            viewModel.refreshRules()
+    LaunchedEffect(currentTab, state.isDaemonOnline) {
+        when (currentTab) {
+            1 -> if (state.isDaemonOnline) viewModel.refreshRules()
+            2 -> viewModel.ensureInstalledAppsLoaded()
+            3 -> if (state.isDaemonOnline && state.caInfo == null) viewModel.refreshCaInfo()
         }
     }
 
@@ -118,7 +118,7 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
                 NavigationBarItem(
                     selected = currentTab == 0,
                     onClick = { currentTab = 0 },
-                    icon = { Icon(Icons.Default.NetworkCheck, contentDescription = null) },
+                    icon = { Icon(SkyNetIcons.NetworkCheck, contentDescription = null) },
                     label = { Text("抓包") }
                 )
                 NavigationBarItem(
@@ -131,10 +131,10 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
                                     Badge { Text("${state.pendingBreakpoints.size}") }
                                 }
                             ) {
-                                Icon(Icons.Default.Tune, contentDescription = null)
+                                Icon(SkyNetIcons.Tune, contentDescription = null)
                             }
                         } else {
-                            Icon(Icons.Default.Tune, contentDescription = null)
+                            Icon(SkyNetIcons.Tune, contentDescription = null)
                         }
                     },
                     label = { Text("规则") }
@@ -142,7 +142,7 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
                 NavigationBarItem(
                     selected = currentTab == 2,
                     onClick = { currentTab = 2 },
-                    icon = { Icon(Icons.Default.Apps, contentDescription = null) },
+                    icon = { Icon(SkyNetIcons.Apps, contentDescription = null) },
                     label = { Text("应用") }
                 )
                 NavigationBarItem(
@@ -210,6 +210,7 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
                 )
                 2 -> AppFilterScreen(
                     state = state,
+                    appInfoCache = viewModel.appInfoCache,
                     onModeChange = { viewModel.setCaptureMode(it) },
                     onSearchChange = { viewModel.updateAppSearchQuery(it) },
                     onShowSystemAppsChange = { viewModel.setShowSystemApps(it) },

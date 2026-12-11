@@ -15,11 +15,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Error
-import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Warning
+import com.skynet.capture.ui.theme.SkyNetIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -168,7 +166,7 @@ fun ToolsScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            Icons.Default.Security,
+                            SkyNetIcons.Security,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
@@ -304,7 +302,7 @@ fun ToolsScreen(
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.PictureInPictureAlt,
+                            imageVector = SkyNetIcons.PictureInPictureAlt,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
@@ -453,7 +451,7 @@ private fun StatusLine(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
-            imageVector = if (ok) Icons.Default.CheckCircle else Icons.Default.Error,
+            imageVector = if (ok) Icons.Default.CheckCircle else SkyNetIcons.Error,
             contentDescription = null,
             tint = if (ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error
         )

@@ -35,6 +35,10 @@ class SkyNetHookEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 hookSelfStatus(lpparam)
                 return
             }
+            // Never hook auxiliary system plugins (e.g. MIUI contentcatcher) loaded into SkyNet's own process
+            if (lpparam.processName == SELF_PACKAGE) {
+                return
+            }
 
             handleTargetPackage(lpparam)
         } catch (t: Throwable) {

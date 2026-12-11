@@ -20,7 +20,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Checkbox
@@ -38,6 +37,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,12 +47,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.skynet.capture.core.AppDisplayInfo
+import com.skynet.capture.core.AppInfoCache
 import com.skynet.capture.ui.SkyNetUiState
+import com.skynet.capture.ui.theme.SkyNetIcons
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppFilterScreen(
     state: SkyNetUiState,
+    appInfoCache: AppInfoCache,
     onModeChange: (String) -> Unit,
     onSearchChange: (String) -> Unit,
     onShowSystemAppsChange: (Boolean) -> Unit,
@@ -166,6 +170,7 @@ fun AppFilterScreen(
                         val checked = app.uid in state.selectedUids
                         AppRowItem(
                             app = app,
+                            appInfoCache = appInfoCache,
                             checked = checked,
                             enabled = state.captureMode != "all",
                             onToggle = { onToggleUid(app.uid) }
@@ -181,10 +186,20 @@ fun AppFilterScreen(
 @Composable
 private fun AppRowItem(
     app: AppDisplayInfo,
+    appInfoCache: AppInfoCache,
     checked: Boolean,
     enabled: Boolean,
     onToggle: () -> Unit
 ) {
+    val icon by produceState(
+        initialValue = app.icon ?: appInfoCache.peekIconForUid(app.uid),
+        key1 = app.uid
+    ) {
+        if (value == null) {
+            value = appInfoCache.loadIconForUid(app.uid)
+        }
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -192,9 +207,10 @@ private fun AppRowItem(
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        if (app.icon != null) {
+        val currentIcon = icon
+        if (currentIcon != null) {
             Image(
-                bitmap = app.icon,
+                bitmap = currentIcon,
                 contentDescription = app.appName,
                 modifier = Modifier
                     .size(40.dp)
@@ -208,7 +224,7 @@ private fun AppRowItem(
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Default.Android, contentDescription = null)
+                Icon(SkyNetIcons.Android, contentDescription = null)
             }
         }
 

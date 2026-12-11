@@ -112,21 +112,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val apiClient = DaemonApiClient()
     val daemonController = DaemonController(appContext, apiClient)
     val appInfoCache = AppInfoCache(appContext)
-    private val prefs = SkyNetPreferences(appContext)
+    private val prefs by lazy { SkyNetPreferences(appContext) }
 
     private val _uiState = MutableStateFlow(
         SkyNetUiState(
             isLsposedActive = HookStatus.isModuleActive(),
-            daemonBinaryPath = daemonController.resolveDaemonBinaryPath(),
-            showSystemApps = prefs.showSystemApps,
-            captureMode = prefs.captureMode,
-            selectedUids = prefs.targetUids,
-            bypassHostsText = prefs.bypassHosts.joinToString("\n"),
-            blockQuic = prefs.blockQuic,
-            portMode = prefs.portMode,
-            customPortsText = prefs.customPorts,
-            isFloatingWindowRunning = FloatingWindowService.isRunning.value,
-            savedFilterPresets = prefs.filterPresets
+            isFloatingWindowRunning = FloatingWindowService.isRunning.value
         )
     )
     val uiState: StateFlow<SkyNetUiState> = _uiState.asStateFlow()
@@ -134,13 +125,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var pollingJob: Job? = null
     private var bypassHotReloadJob: Job? = null
     private var filterJob: Job? = null
+    private var appsLoadedOnce: Boolean = false
 
     init {
-        refreshEnvironmentStatus()
-        loadInstalledApps()
+        // Keep constructor and first frame free of blocking disk I/O and su forks.
         observeServiceStopRequests()
         observeFloatingWindowState()
+        loadInitialPreferencesAndEnvironment()
+        refreshDaemonHealth(deferSecondary = true)
     }
+
+    private fun loadInitialPreferencesAndEnvironment() {
+        viewModelScope.launch {
+            // 1. Load local prefs & daemon binary path on IO (fast, ~2-5ms)
+            val loadedPrefs = withContext(Dispatchers.IO) {
+                InitialPrefsSnapshot(
+                    daemonBinaryPath = daemonController.resolveDaemonBinaryPath(),
+                    showSystemApps = prefs.showSystemApps,
+                    captureMode = prefs.captureMode,
+                    selectedUids = prefs.targetUids,
+                    bypassHostsText = prefs.bypassHosts.joinToString("\n"),
+                    blockQuic = prefs.blockQuic,
+                    portMode = prefs.portMode,
+                    customPortsText = prefs.customPorts,
+                    savedFilterPresets = prefs.filterPresets
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    daemonBinaryPath = loadedPrefs.daemonBinaryPath,
+                    showSystemApps = loadedPrefs.showSystemApps,
+                    captureMode = loadedPrefs.captureMode,
+                    selectedUids = loadedPrefs.selectedUids,
+                    bypassHostsText = loadedPrefs.bypassHostsText,
+                    blockQuic = loadedPrefs.blockQuic,
+                    portMode = loadedPrefs.portMode,
+                    customPortsText = loadedPrefs.customPortsText,
+                    savedFilterPresets = loadedPrefs.savedFilterPresets
+                )
+            }
+
+            // 2. Check root availability in parallel without blocking daemon health / first frame
+            val rootOk = RootManager.isRootAvailable()
+            _uiState.update {
+                it.copy(
+                    isRootAvailable = rootOk,
+                    isLsposedActive = HookStatus.isModuleActive()
+                )
+            }
+        }
+    }
+
+    private data class InitialPrefsSnapshot(
+        val daemonBinaryPath: String,
+        val showSystemApps: Boolean,
+        val captureMode: String,
+        val selectedUids: Set<Int>,
+        val bypassHostsText: String,
+        val blockQuic: Boolean,
+        val portMode: String,
+        val customPortsText: String,
+        val savedFilterPresets: List<FilterPreset>
+    )
 
     private fun observeFloatingWindowState() {
         viewModelScope.launch {
@@ -173,20 +219,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshEnvironmentStatus() {
         viewModelScope.launch {
+            // Run root check and daemon health check concurrently
+            launch { refreshDaemonHealth(deferSecondary = false) }
+            val binPath = withContext(Dispatchers.IO) { daemonController.resolveDaemonBinaryPath() }
             val rootOk = RootManager.isRootAvailable()
             val lsposedOk = HookStatus.isModuleActive()
             _uiState.update {
                 it.copy(
                     isRootAvailable = rootOk,
                     isLsposedActive = lsposedOk,
-                    daemonBinaryPath = daemonController.resolveDaemonBinaryPath()
+                    daemonBinaryPath = binPath
                 )
             }
-            refreshDaemonHealth()
         }
     }
 
-    fun refreshDaemonHealth() {
+    fun refreshDaemonHealth(deferSecondary: Boolean = false) {
         viewModelScope.launch {
             val healthRes = apiClient.getHealth()
             if (healthRes.isSuccess) {
@@ -206,9 +254,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     stopPolling()
                     _uiState.update { it.copy(pendingBreakpoints = emptyList()) }
                 }
-                refreshCaInfo()
                 fetchFlowsOnce()
-                refreshRules()
+                if (deferSecondary) {
+                    // Defer non-first-screen rules & CA checks until after initial frame settles
+                    launch {
+                        delay(1_000L)
+                        refreshRules()
+                    }
+                } else {
+                    refreshCaInfo()
+                    refreshRules()
+                }
             } else {
                 _uiState.update {
                     it.copy(
@@ -404,6 +460,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (needsRefilter) {
                     applyFilterStateChange { it }
+                }
+                val visibleUids = data.flows.asSequence().map { it.uid }.distinct().take(32).toList()
+                if (visibleUids.isNotEmpty()) {
+                    launch { appInfoCache.warmUpUids(visibleUids, loadIcons = true) }
                 }
                 if (_uiState.value.isCapturing) {
                     CaptureForegroundService.updateCount(appContext, data.total)
@@ -712,10 +772,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- App Filter ----
 
+    fun ensureInstalledAppsLoaded() {
+        if (appsLoadedOnce || _uiState.value.isLoadingApps) return
+        loadInstalledApps()
+    }
+
     fun loadInstalledApps() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingApps = true) }
             val apps = appInfoCache.loadInstalledApps(_uiState.value.showSystemApps)
+            appsLoadedOnce = true
             _uiState.update { it.copy(installedApps = apps, isLoadingApps = false) }
         }
     }

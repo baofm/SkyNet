@@ -25,29 +25,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.HelpOutline
-import androidx.compose.material.icons.filled.Android
-import androidx.compose.material.icons.filled.BookmarkAdd
-import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.FilterList
-import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -71,6 +61,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,6 +86,7 @@ import com.skynet.capture.core.FlowFilterEngine
 import com.skynet.capture.core.ProtocolFilter
 import com.skynet.capture.data.model.FlowSummary
 import com.skynet.capture.ui.SkyNetUiState
+import com.skynet.capture.ui.theme.SkyNetIcons
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -162,7 +155,7 @@ fun CaptureScreen(
                 actions = {
                     IconButton(onClick = onToggleFloatingWindow) {
                         Icon(
-                            imageVector = Icons.Default.PictureInPictureAlt,
+                            imageVector = SkyNetIcons.PictureInPictureAlt,
                             contentDescription = "悬浮窗",
                             tint = if (state.isFloatingWindowRunning) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.onSurface
@@ -172,10 +165,10 @@ fun CaptureScreen(
                         Icon(Icons.Default.Refresh, contentDescription = "刷新")
                     }
                     IconButton(onClick = onClearFlows, enabled = state.isDaemonOnline) {
-                        Icon(Icons.Default.DeleteSweep, contentDescription = "清空记录")
+                        Icon(SkyNetIcons.DeleteSweep, contentDescription = "清空记录")
                     }
                     IconButton(onClick = onExportHar, enabled = state.isDaemonOnline && state.rawFlows.isNotEmpty()) {
-                        Icon(Icons.Default.Download, contentDescription = "导出 HAR")
+                        Icon(SkyNetIcons.Download, contentDescription = "导出 HAR")
                     }
                 }
             )
@@ -189,7 +182,7 @@ fun CaptureScreen(
                 else MaterialTheme.colorScheme.onPrimary,
                 icon = {
                     Icon(
-                        imageVector = if (state.isCapturing) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        imageVector = if (state.isCapturing) SkyNetIcons.Stop else Icons.Default.PlayArrow,
                         contentDescription = null
                     )
                 },
@@ -246,7 +239,7 @@ fun CaptureScreen(
                             modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
-                                Icons.AutoMirrored.Filled.HelpOutline,
+                                SkyNetIcons.HelpOutline,
                                 contentDescription = "过滤语法",
                                 modifier = Modifier.size(19.dp)
                             )
@@ -259,14 +252,14 @@ fun CaptureScreen(
                             if (advCount > 0) {
                                 BadgedBox(badge = { Badge { Text("$advCount") } }) {
                                     Icon(
-                                        Icons.Default.FilterList,
+                                        SkyNetIcons.FilterList,
                                         contentDescription = "高级筛选",
                                         tint = MaterialTheme.colorScheme.primary
                                     )
                                 }
                             } else {
                                 Icon(
-                                    Icons.Default.FilterList,
+                                    SkyNetIcons.FilterList,
                                     contentDescription = "高级筛选"
                                 )
                             }
@@ -287,77 +280,88 @@ fun CaptureScreen(
                 )
             }
 
-            // Quick Filter Chips Row (most frequently used Charles / mitmproxy / DevTools filters)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
+            // Quick Filter Chips Row (LazyRow avoids composing/measuring offscreen Material3 chips on first frame)
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                FilterChip(
-                    selected = filter.hideAssets,
-                    onClick = onToggleHideAssets,
-                    label = { Text("去静态 !~a") }
-                )
-                FilterChip(
-                    selected = ContentCategory.JSON in filter.contentCategories,
-                    onClick = { onToggleContentCategory(ContentCategory.JSON) },
-                    label = { Text("JSON") }
-                )
-                FilterChip(
-                    selected = ContentCategory.HTML_XML in filter.contentCategories,
-                    onClick = { onToggleContentCategory(ContentCategory.HTML_XML) },
-                    label = { Text("HTML") }
-                )
-                FilterChip(
-                    selected = ContentCategory.IMAGE in filter.contentCategories,
-                    onClick = { onToggleContentCategory(ContentCategory.IMAGE) },
-                    label = { Text("图片") }
-                )
-                FilterChip(
-                    selected = ContentCategory.WS in filter.contentCategories,
-                    onClick = { onToggleContentCategory(ContentCategory.WS) },
-                    label = { Text("WS") }
-                )
-
-                Spacer(modifier = Modifier.width(2.dp))
-
-                listOf("GET", "POST", "PUT", "DELETE").forEach { m ->
+                item(key = "hide_assets") {
+                    FilterChip(
+                        selected = filter.hideAssets,
+                        onClick = onToggleHideAssets,
+                        label = { Text("去静态 !~a") }
+                    )
+                }
+                item(key = "cat_json") {
+                    FilterChip(
+                        selected = ContentCategory.JSON in filter.contentCategories,
+                        onClick = { onToggleContentCategory(ContentCategory.JSON) },
+                        label = { Text("JSON") }
+                    )
+                }
+                item(key = "cat_html") {
+                    FilterChip(
+                        selected = ContentCategory.HTML_XML in filter.contentCategories,
+                        onClick = { onToggleContentCategory(ContentCategory.HTML_XML) },
+                        label = { Text("HTML") }
+                    )
+                }
+                item(key = "cat_img") {
+                    FilterChip(
+                        selected = ContentCategory.IMAGE in filter.contentCategories,
+                        onClick = { onToggleContentCategory(ContentCategory.IMAGE) },
+                        label = { Text("图片") }
+                    )
+                }
+                item(key = "cat_ws") {
+                    FilterChip(
+                        selected = ContentCategory.WS in filter.contentCategories,
+                        onClick = { onToggleContentCategory(ContentCategory.WS) },
+                        label = { Text("WS") }
+                    )
+                }
+                items(
+                    items = listOf("GET", "POST", "PUT", "DELETE"),
+                    key = { "method_$it" }
+                ) { m ->
                     FilterChip(
                         selected = m in filter.methods,
                         onClick = { onToggleMethodFilter(m) },
                         label = { Text(m) }
                     )
                 }
-
-                Spacer(modifier = Modifier.width(2.dp))
-
-                listOf(
-                    "2xx" to "2xx",
-                    "3xx" to "3xx",
-                    "4xx" to "4xx",
-                    "5xx" to "5xx",
-                    "err" to "ERR"
-                ).forEach { (key, label) ->
+                items(
+                    items = listOf(
+                        "2xx" to "2xx",
+                        "3xx" to "3xx",
+                        "4xx" to "4xx",
+                        "5xx" to "5xx",
+                        "err" to "ERR"
+                    ),
+                    key = { "status_${it.first}" }
+                ) { (key, label) ->
                     FilterChip(
                         selected = key in filter.statusGroups,
                         onClick = { onToggleStatusFilter(key) },
                         label = { Text(label) }
                     )
                 }
-
-                FilterChip(
-                    selected = filter.minDurationMs >= 500L,
-                    onClick = onToggleSlowFilter,
-                    label = { Text("慢>500ms") }
-                )
-                FilterChip(
-                    selected = filter.onlyRewritten,
-                    onClick = onToggleOnlyRewritten,
-                    label = { Text("RW/Mock") }
-                )
+                item(key = "slow") {
+                    FilterChip(
+                        selected = filter.minDurationMs >= 500L,
+                        onClick = onToggleSlowFilter,
+                        label = { Text("慢>500ms") }
+                    )
+                }
+                item(key = "rw") {
+                    FilterChip(
+                        selected = filter.onlyRewritten,
+                        onClick = onToggleOnlyRewritten,
+                        label = { Text("RW/Mock") }
+                    )
+                }
             }
 
             // Active Filter Summary & Removable Chips (Focus / Exclude / App / Modes)
@@ -461,7 +465,8 @@ fun CaptureScreen(
 
     val targetFlow = longPressedFlow
     if (targetFlow != null) {
-        val targetApp = remember(targetFlow.uid) { appInfoCache.getAppInfoForUid(targetFlow.uid) }
+        val cacheVer by appInfoCache.cacheVersion.collectAsState()
+        val targetApp = remember(targetFlow.uid, cacheVer) { appInfoCache.peekAppInfoForUid(targetFlow.uid) }
         val isFocused = targetFlow.host in filter.focusHosts
         FlowQuickFilterDialog(
             flow = targetFlow,
@@ -561,8 +566,9 @@ private fun ActiveFilterSummaryBar(
             filter.excludeHosts.forEach { host ->
                 RemovableTinyChip("排除: $host") { onRemoveExcludeHost(host) }
             }
+            val cacheVer by appInfoCache.cacheVersion.collectAsState()
             filter.selectedAppUids.forEach { uid ->
-                val appName = remember(uid) { appInfoCache.getAppInfoForUid(uid).appName }
+                val appName = remember(uid, cacheVer) { appInfoCache.peekAppInfoForUid(uid).appName }
                 RemovableTinyChip("App: $appName") { onRemoveAppUid(uid) }
             }
         }
@@ -600,7 +606,13 @@ private fun FlowListItem(
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
-    val appInfo = remember(flow.uid) { appInfoCache.getAppInfoForUid(flow.uid) }
+    val cacheVer by appInfoCache.cacheVersion.collectAsState()
+    val appInfo = remember(flow.uid, cacheVer) { appInfoCache.peekAppInfoForUid(flow.uid) }
+    LaunchedEffect(flow.uid) {
+        if (flow.uid > 2000 && (appInfo.packageName.startsWith("uid.") || appInfo.icon == null)) {
+            appInfoCache.warmUpUids(listOf(flow.uid), loadIcons = true)
+        }
+    }
     val categoryTag = remember(flow.id, flow.contentType, flow.path, flow.protocol, flow.wsFrameCount) {
         when (FlowFilterEngine.classifyContentCategory(flow)) {
             ContentCategory.JSON -> "JSON"
@@ -642,7 +654,7 @@ private fun FlowListItem(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Default.Android,
+                    imageVector = SkyNetIcons.Android,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(20.dp)
@@ -704,7 +716,7 @@ private fun FlowListItem(
                 }
                 if (isFocusedHost) {
                     Icon(
-                        imageVector = Icons.Default.CenterFocusStrong,
+                        imageVector = SkyNetIcons.CenterFocusStrong,
                         contentDescription = "已聚焦",
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(13.dp)
@@ -789,14 +801,15 @@ private fun AdvancedFilterSheet(
             .map { it.key to it.value }
     }
 
-    val capturedApps = remember(rawFlows) {
+    val cacheVer by appInfoCache.cacheVersion.collectAsState()
+    val capturedApps = remember(rawFlows, cacheVer) {
         rawFlows
             .groupingBy { it.uid }
             .eachCount()
             .entries
             .sortedByDescending { it.value }
             .map { (uid, count) ->
-                val info = appInfoCache.getAppInfoForUid(uid)
+                val info = appInfoCache.peekAppInfoForUid(uid)
                 Triple(uid, info.appName, count)
             }
     }
@@ -850,7 +863,7 @@ private fun AdvancedFilterSheet(
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                         ) {
                             Icon(
-                                Icons.Default.BookmarkAdd,
+                                SkyNetIcons.BookmarkAdd,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -1005,7 +1018,7 @@ private fun AdvancedFilterSheet(
                                         }
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.CenterFocusStrong,
+                                            imageVector = SkyNetIcons.CenterFocusStrong,
                                             contentDescription = "聚焦域名",
                                             modifier = Modifier.size(17.dp),
                                             tint = if (focused) MaterialTheme.colorScheme.primary
@@ -1028,7 +1041,7 @@ private fun AdvancedFilterSheet(
                                         }
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.VisibilityOff,
+                                            imageVector = SkyNetIcons.VisibilityOff,
                                             contentDescription = "隐藏域名",
                                             modifier = Modifier.size(17.dp),
                                             tint = if (excluded) MaterialTheme.colorScheme.error
@@ -1386,7 +1399,7 @@ private fun FlowQuickFilterDialog(
                         onClick = onToggleFocusHost,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Default.CenterFocusStrong, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(SkyNetIcons.CenterFocusStrong, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = if (isFocused) "取消聚焦域名: ${flow.host}" else "聚焦此域名 (Focus): ${flow.host}",
@@ -1398,7 +1411,7 @@ private fun FlowQuickFilterDialog(
                         onClick = onExcludeHost,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Default.VisibilityOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(SkyNetIcons.VisibilityOff, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "隐藏此域名 (Exclude): ${flow.host}",
@@ -1411,7 +1424,7 @@ private fun FlowQuickFilterDialog(
                     onClick = onFocusApp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Default.Android, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(SkyNetIcons.Android, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("仅看此应用: $appName", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -1419,7 +1432,7 @@ private fun FlowQuickFilterDialog(
                     onClick = onFilterPathPrefix,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Default.FilterList, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(SkyNetIcons.FilterList, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("按路径前缀过滤", maxLines = 1)
                 }
@@ -1427,7 +1440,7 @@ private fun FlowQuickFilterDialog(
                     onClick = onCopyUrl,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(SkyNetIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("复制完整 URL")
                 }
