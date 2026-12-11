@@ -15,9 +15,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -37,6 +40,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -46,10 +50,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,9 +71,16 @@ import androidx.compose.ui.unit.sp
 import com.skynet.capture.core.AppInfoCache
 import com.skynet.capture.core.BodyFormatter
 import com.skynet.capture.core.BodyViewMode
+import com.skynet.capture.core.FormattedBodyResult
 import com.skynet.capture.data.model.FlowDetail
 import com.skynet.capture.data.model.ReplayResponse
 import com.skynet.capture.data.model.WsFrame
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private const val WS_FRAME_PREVIEW_CHARS = 8 * 1024
+private const val REPLAY_MAX_EDIT_BODY_CHARS = 64 * 1024
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -79,8 +94,9 @@ fun FlowDetailScreen(
     onCopiedToast: (String) -> Unit
 ) {
     val context = LocalContext.current
-    var selectedTab by remember { mutableIntStateOf(0) }
-    var showReplayDialog by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    var selectedTab by remember(flow.id) { mutableIntStateOf(0) }
+    var showReplayDialog by remember(flow.id) { mutableStateOf(false) }
 
     val hasWebSocket = flow.wsFrames.isNotEmpty() ||
         flow.protocol.equals("WS", ignoreCase = true) ||
@@ -90,6 +106,7 @@ fun FlowDetailScreen(
     } else {
         listOf("Overview", "Request", "Response")
     }
+    val safeTab = selectedTab.coerceIn(0, tabs.lastIndex)
 
     Scaffold(
         topBar = {
@@ -119,10 +136,18 @@ fun FlowDetailScreen(
                 actions = {
                     IconButton(
                         onClick = {
-                            val curl = BodyFormatter.buildCurlCommand(flow)
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("cURL", curl))
-                            onCopiedToast("已复制 cURL 命令")
+                            scope.launch {
+                                val curl = withContext(Dispatchers.Default) {
+                                    BodyFormatter.buildCurlCommand(flow)
+                                }
+                                copyTextSafely(
+                                    context = context,
+                                    label = "cURL",
+                                    text = curl,
+                                    successMessage = "已复制 cURL 命令",
+                                    onToast = onCopiedToast
+                                )
+                            }
                         }
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = "复制 cURL")
@@ -139,30 +164,40 @@ fun FlowDetailScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            TabRow(selectedTabIndex = selectedTab) {
+            TabRow(selectedTabIndex = safeTab) {
                 tabs.forEachIndexed { index, title ->
                     Tab(
-                        selected = selectedTab == index,
+                        selected = safeTab == index,
                         onClick = { selectedTab = index },
                         text = { Text(title) }
                     )
                 }
             }
 
-            when (selectedTab) {
+            when (safeTab) {
                 0 -> OverviewTab(flow = flow, appInfoCache = appInfoCache)
-                1 -> MessageTab(
-                    headers = flow.reqHeaders,
-                    bodyText = flow.reqBodyText,
-                    bodyBase64 = flow.reqBodyBase64,
-                    isBinary = flow.reqIsBinary
-                )
-                2 -> MessageTab(
-                    headers = flow.resHeaders,
-                    bodyText = flow.resBodyText,
-                    bodyBase64 = flow.resBodyBase64,
-                    isBinary = flow.resIsBinary
-                )
+                1 -> key(flow.id, "req") {
+                    MessageTab(
+                        flowId = flow.id,
+                        tabKey = "req",
+                        headers = flow.reqHeaders,
+                        bodyText = flow.reqBodyText,
+                        bodyBase64 = flow.reqBodyBase64,
+                        isBinary = flow.reqIsBinary,
+                        onCopiedToast = onCopiedToast
+                    )
+                }
+                2 -> key(flow.id, "res") {
+                    MessageTab(
+                        flowId = flow.id,
+                        tabKey = "res",
+                        headers = flow.resHeaders,
+                        bodyText = flow.resBodyText,
+                        bodyBase64 = flow.resBodyBase64,
+                        isBinary = flow.resIsBinary,
+                        onCopiedToast = onCopiedToast
+                    )
+                }
                 3 -> WsFramesTab(frames = flow.wsFrames)
             }
         }
@@ -176,6 +211,28 @@ fun FlowDetailScreen(
             onDismiss = { showReplayDialog = false },
             onSend = onReplay
         )
+    }
+}
+
+private fun copyTextSafely(
+    context: Context,
+    label: String,
+    text: String,
+    successMessage: String,
+    onToast: (String) -> Unit
+) {
+    val truncated = text.length > BodyFormatter.MAX_CLIPBOARD_CHARS
+    val payload = if (truncated) text.substring(0, BodyFormatter.MAX_CLIPBOARD_CHARS) else text
+    val ok = runCatching {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, payload))
+    }.isSuccess
+    if (!ok) {
+        onToast("复制失败：内容过大")
+    } else if (truncated) {
+        onToast("$successMessage（已截取前 ${BodyFormatter.formatBytes(BodyFormatter.MAX_CLIPBOARD_CHARS.toLong())}）")
+    } else {
+        onToast(successMessage)
     }
 }
 
@@ -245,108 +302,337 @@ private fun KeyValueRow(key: String, value: String, isError: Boolean = false) {
 
 @Composable
 private fun MessageTab(
+    flowId: Long,
+    tabKey: String,
     headers: List<List<String>>,
     bodyText: String,
     bodyBase64: String,
-    isBinary: Boolean
+    isBinary: Boolean,
+    onCopiedToast: (String) -> Unit
 ) {
-    var viewMode by remember { mutableStateOf(if (isBinary) BodyViewMode.HEX else BodyViewMode.JSON) }
-    val formattedBody = remember(bodyText, bodyBase64, isBinary, viewMode) {
-        BodyFormatter.formatBody(bodyText, bodyBase64, isBinary, viewMode)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+
+    var viewMode by remember(flowId, tabKey, isBinary) {
+        mutableStateOf(if (isBinary) BodyViewMode.HEX else BodyViewMode.JSON)
+    }
+    var maxDisplayChars by remember(flowId, tabKey, viewMode) {
+        mutableIntStateOf(BodyFormatter.DEFAULT_PREVIEW_CHARS)
+    }
+    var maxHexBytes by remember(flowId, tabKey, viewMode) {
+        mutableIntStateOf(BodyFormatter.DEFAULT_HEX_BYTES)
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+    var formattedResult by remember(flowId, tabKey) { mutableStateOf<FormattedBodyResult?>(null) }
+    var isFormatting by remember(flowId, tabKey) { mutableStateOf(true) }
+
+    LaunchedEffect(flowId, tabKey, bodyText, bodyBase64, isBinary, viewMode, maxDisplayChars, maxHexBytes) {
+        isFormatting = true
+        val result = withContext(Dispatchers.Default) {
+            BodyFormatter.formatBodyChunked(
+                text = bodyText,
+                base64 = bodyBase64,
+                isBinary = isBinary,
+                mode = viewMode,
+                maxDisplayChars = maxDisplayChars,
+                maxHexBytes = maxHexBytes
+            )
+        }
+        formattedResult = result
+        isFormatting = false
+    }
+
+    val surfaceVariantColor = MaterialTheme.colorScheme.surfaceVariant
+    val bodyMonoStyle = MaterialTheme.typography.bodySmall.copy(
+        fontFamily = FontFamily.Monospace,
+        fontSize = 12.sp,
+        lineHeight = 18.sp
+    )
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(12.dp)
     ) {
-        Text(
-            text = "Headers (${headers.size})",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold
-        )
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-        ) {
-            SelectionContainer {
-                Column(
-                    modifier = Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+        item(key = "headers_title") {
+            Text(
+                text = "Headers (${headers.size})",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+        }
+
+        if (headers.isEmpty()) {
+            item(key = "headers_empty") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(surfaceVariantColor, RoundedCornerShape(8.dp))
+                        .padding(10.dp)
                 ) {
-                    if (headers.isEmpty()) {
+                    Text(
+                        "(No Headers)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else {
+            itemsIndexed(
+                items = headers,
+                key = { index, _ -> "hdr_$index" }
+            ) { index, pair ->
+                val isFirst = index == 0
+                val isLast = index == headers.lastIndex
+                val shape = RoundedCornerShape(
+                    topStart = if (isFirst) 8.dp else 0.dp,
+                    topEnd = if (isFirst) 8.dp else 0.dp,
+                    bottomStart = if (isLast) 8.dp else 0.dp,
+                    bottomEnd = if (isLast) 8.dp else 0.dp
+                )
+                val k = pair.getOrNull(0).orEmpty()
+                val v = pair.getOrNull(1).orEmpty()
+                SelectionContainer {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(surfaceVariantColor, shape)
+                            .padding(
+                                start = 10.dp,
+                                end = 10.dp,
+                                top = if (isFirst) 10.dp else 2.dp,
+                                bottom = if (isLast) 10.dp else 2.dp
+                            )
+                    ) {
                         Text(
-                            "(No Headers)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = "$k: ",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace
+                            ),
+                            color = MaterialTheme.colorScheme.primary
                         )
-                    } else {
-                        headers.forEach { pair ->
-                            val k = pair.getOrNull(0).orEmpty()
-                            val v = pair.getOrNull(1).orEmpty()
-                            Row(modifier = Modifier.fillMaxWidth()) {
-                                Text(
-                                    text = "$k: ",
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace
-                                    ),
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = v,
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                )
-                            }
-                        }
+                        Text(
+                            text = v,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace
+                            )
+                        )
                     }
                 }
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Body",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                BodyViewMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = viewMode == mode,
-                        onClick = { viewMode = mode },
-                        label = { Text(mode.label) }
+        item(key = "body_toolbar") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 14.dp, bottom = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Body",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
                     )
+                    val bytesEst = formattedResult?.totalBytesEstimate ?: 0
+                    if (bytesEst > 0) {
+                        Text(
+                            text = BodyFormatter.formatBytes(bytesEst.toLong()),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (isFormatting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp
+                        )
+                    }
+                    IconButton(
+                        modifier = Modifier.size(28.dp),
+                        onClick = {
+                            scope.launch {
+                                val textToCopy = withContext(Dispatchers.Default) {
+                                    when {
+                                        viewMode == BodyViewMode.HEX -> {
+                                            formattedResult?.chunks?.joinToString("\n").orEmpty()
+                                        }
+                                        bodyText.isNotEmpty() -> {
+                                            if (viewMode == BodyViewMode.JSON && BodyFormatter.looksLikeJson(bodyText)) {
+                                                BodyFormatter.prettyPrintJsonFast(
+                                                    bodyText,
+                                                    maxOutputChars = BodyFormatter.MAX_CLIPBOARD_CHARS + 1
+                                                ).first
+                                            } else {
+                                                bodyText
+                                            }
+                                        }
+                                        else -> formattedResult?.chunks?.joinToString("\n").orEmpty()
+                                    }
+                                }
+                                if (textToCopy.isBlank()) {
+                                    onCopiedToast("Body 为空")
+                                } else {
+                                    copyTextSafely(
+                                        context = context,
+                                        label = "SkyNet Body",
+                                        text = textToCopy,
+                                        successMessage = "已复制 Body",
+                                        onToast = onCopiedToast
+                                    )
+                                }
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = "复制 Body",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    BodyViewMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = viewMode == mode,
+                            onClick = { viewMode = mode },
+                            label = { Text(mode.label) }
+                        )
+                    }
                 }
             }
         }
 
-        SelectionContainer {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(8.dp)
-                    )
-                    .padding(10.dp)
-            ) {
-                Text(
-                    text = formattedBody,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp
-                    )
+        val currentResult = formattedResult
+        if (currentResult == null) {
+            item(key = "body_loading") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(surfaceVariantColor, RoundedCornerShape(8.dp))
+                        .padding(vertical = 24.dp, horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Text(
+                            text = "正在格式化响应体...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        } else {
+            val chunks = currentResult.chunks
+            itemsIndexed(
+                items = chunks,
+                key = { index, _ -> "body_${currentResult.mode.name}_$index" }
+            ) { index, chunk ->
+                val isFirst = index == 0
+                val isLast = index == chunks.lastIndex
+                val shape = RoundedCornerShape(
+                    topStart = if (isFirst) 8.dp else 0.dp,
+                    topEnd = if (isFirst) 8.dp else 0.dp,
+                    bottomStart = if (isLast) 8.dp else 0.dp,
+                    bottomEnd = if (isLast) 8.dp else 0.dp
                 )
+                SelectionContainer {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(surfaceVariantColor, shape)
+                            .padding(
+                                start = 10.dp,
+                                end = 10.dp,
+                                top = if (isFirst) 10.dp else 0.dp,
+                                bottom = if (isLast) 10.dp else 0.dp
+                            )
+                    ) {
+                        Text(
+                            text = chunk,
+                            style = bodyMonoStyle
+                        )
+                    }
+                }
+            }
+
+            if (currentResult.isTruncated) {
+                item(key = "body_truncated_footer") {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val summaryText = if (currentResult.mode == BodyViewMode.HEX) {
+                                "已显示前 ${BodyFormatter.formatBytes(currentResult.displayedChars.toLong())} / 共 ${BodyFormatter.formatBytes(currentResult.totalBytesEstimate.toLong())}"
+                            } else {
+                                "内容较大，当前分页预览前 ${BodyFormatter.formatBytes(currentResult.displayedChars.toLong())}（总计约 ${BodyFormatter.formatBytes(currentResult.totalBytesEstimate.toLong())}）"
+                            }
+                            Text(
+                                text = summaryText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (currentResult.mode == BodyViewMode.HEX) {
+                                    if (maxHexBytes < BodyFormatter.MAX_HEX_BYTES) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                maxHexBytes = (maxHexBytes + BodyFormatter.HEX_LOAD_STEP_BYTES)
+                                                    .coerceAtMost(BodyFormatter.MAX_HEX_BYTES)
+                                            },
+                                            enabled = !isFormatting
+                                        ) {
+                                            Text("加载更多 (+16KB)")
+                                        }
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            maxDisplayChars = if (maxDisplayChars > Int.MAX_VALUE - BodyFormatter.PREVIEW_LOAD_STEP_CHARS) {
+                                                Int.MAX_VALUE
+                                            } else {
+                                                maxDisplayChars + BodyFormatter.PREVIEW_LOAD_STEP_CHARS
+                                            }
+                                        },
+                                        enabled = !isFormatting
+                                    ) {
+                                        Text("加载更多 (+128KB)")
+                                    }
+                                    TextButton(
+                                        onClick = { maxDisplayChars = Int.MAX_VALUE },
+                                        enabled = !isFormatting
+                                    ) {
+                                        Text("加载全部")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -371,83 +657,113 @@ private fun WsFramesTab(frames: List<WsFrame>) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         items(frames, key = { it.id }) { frame ->
-            val isSend = frame.direction.equals("send", ignoreCase = true)
-            val dirColor = if (isSend) Color(0xFF0284C7) else Color(0xFF059669)
-            val dirLabel = if (isSend) "↑ 发送" else "↓ 接收"
-            val formattedPayload = remember(frame.id, frame.payloadText) {
-                if (frame.payloadText.isBlank()) "(Empty Payload)"
-                else BodyFormatter.prettyPrintJson(frame.payloadText)
-            }
+            WsFrameCard(frame = frame)
+        }
+    }
+}
 
-            Card(
+@Composable
+private fun WsFrameCard(frame: WsFrame) {
+    val isSend = frame.direction.equals("send", ignoreCase = true)
+    val dirColor = if (isSend) Color(0xFF0284C7) else Color(0xFF059669)
+    val dirLabel = if (isSend) "↑ 发送" else "↓ 接收"
+    var expanded by remember(frame.id) { mutableStateOf(false) }
+
+    val limit = if (expanded) 64 * 1024 else WS_FRAME_PREVIEW_CHARS
+    val formattedPair by produceState(
+        initialValue = (if (frame.payloadText.isBlank()) "(Empty Payload)" else "格式化中...") to false,
+        key1 = frame.id,
+        key2 = frame.payloadText,
+        key3 = limit
+    ) {
+        value = withContext(Dispatchers.Default) {
+            if (frame.payloadText.isBlank()) {
+                "(Empty Payload)" to false
+            } else if (BodyFormatter.looksLikeJson(frame.payloadText)) {
+                BodyFormatter.prettyPrintJsonFast(frame.payloadText, maxOutputChars = limit)
+            } else {
+                val truncated = frame.payloadText.length > limit
+                val text = if (truncated) frame.payloadText.substring(0, limit) else frame.payloadText
+                text to truncated
+            }
+        }
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                Surface(
+                    color = dirColor.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(4.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Surface(
-                            color = dirColor.copy(alpha = 0.16f),
-                            shape = RoundedCornerShape(4.dp)
-                        ) {
-                            Text(
-                                text = dirLabel,
-                                color = dirColor,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                        Surface(
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(4.dp)
-                        ) {
-                            Text(
-                                text = frame.opcode.uppercase(),
-                                color = MaterialTheme.colorScheme.primary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                        Text(
-                            text = BodyFormatter.formatBytes(frame.size),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                    Text(
+                        text = dirLabel,
+                        color = dirColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(4.dp)
+                ) {
+                    Text(
+                        text = frame.opcode.uppercase(),
+                        color = MaterialTheme.colorScheme.primary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                Text(
+                    text = BodyFormatter.formatBytes(frame.size),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.weight(1f))
+                Text(
+                    text = BodyFormatter.formatTimestamp(frame.timestampMs),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            SelectionContainer {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            color = MaterialTheme.colorScheme.surface,
+                            shape = RoundedCornerShape(6.dp)
                         )
-                        Spacer(modifier = Modifier.weight(1f))
-                        Text(
-                            text = BodyFormatter.formatTimestamp(frame.timestampMs),
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = formattedPair.first,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
                         )
-                    }
-                    SelectionContainer {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(
-                                    color = MaterialTheme.colorScheme.surface,
-                                    shape = RoundedCornerShape(6.dp)
-                                )
-                                .padding(8.dp)
-                        ) {
-                            Text(
-                                text = formattedPayload,
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                    lineHeight = 17.sp
-                                )
-                            )
-                        }
-                    }
+                    )
+                }
+            }
+            if (formattedPair.second && !expanded) {
+                TextButton(
+                    onClick = { expanded = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text("展开更多内容")
                 }
             }
         }
@@ -471,7 +787,30 @@ private fun ReplayEditDialog(
             }
         )
     }
-    var bodyText by remember(flow.id) { mutableStateOf(flow.reqBodyText) }
+    val bodyWasTruncated = remember(flow.id) { flow.reqBodyText.length > REPLAY_MAX_EDIT_BODY_CHARS }
+    var bodyText by remember(flow.id) {
+        mutableStateOf(
+            if (flow.reqBodyText.length > REPLAY_MAX_EDIT_BODY_CHARS) {
+                flow.reqBodyText.substring(0, REPLAY_MAX_EDIT_BODY_CHARS)
+            } else {
+                flow.reqBodyText
+            }
+        )
+    }
+
+    val replayPreview by produceState(
+        initialValue = "",
+        key1 = replayResponse?.resBodyText
+    ) {
+        val raw = replayResponse?.resBodyText.orEmpty()
+        value = if (raw.isEmpty()) {
+            ""
+        } else {
+            withContext(Dispatchers.Default) {
+                BodyFormatter.prettyPrintJson(raw, maxOutputChars = 2000)
+            }
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -511,7 +850,12 @@ private fun ReplayEditDialog(
                 OutlinedTextField(
                     value = bodyText,
                     onValueChange = { bodyText = it },
-                    label = { Text("Request Body") },
+                    label = {
+                        Text(
+                            if (bodyWasTruncated) "Request Body（已截断前 64KB 以便编辑）"
+                            else "Request Body"
+                        )
+                    },
                     minLines = 3,
                     maxLines = 5,
                     modifier = Modifier.fillMaxWidth()
@@ -539,7 +883,7 @@ private fun ReplayEditDialog(
                         color = if (replayResponse.ok) MaterialTheme.colorScheme.tertiary
                         else MaterialTheme.colorScheme.error
                     )
-                    if (replayResponse.resBodyText.isNotEmpty()) {
+                    if (replayPreview.isNotEmpty()) {
                         SelectionContainer {
                             Box(
                                 modifier = Modifier
@@ -551,7 +895,7 @@ private fun ReplayEditDialog(
                                     .padding(8.dp)
                             ) {
                                 Text(
-                                    text = BodyFormatter.prettyPrintJson(replayResponse.resBodyText).take(2000),
+                                    text = replayPreview,
                                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
                                 )
                             }
