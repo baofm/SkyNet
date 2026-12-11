@@ -20,6 +20,7 @@ import com.skynet.capture.core.DaemonController
 import com.skynet.capture.core.FilterPreset
 import com.skynet.capture.core.FlowFilterEngine
 import com.skynet.capture.core.ProtocolFilter
+import com.skynet.capture.core.RemoteContentQuery
 import com.skynet.capture.core.RootManager
 import com.skynet.capture.data.api.DaemonApiClient
 import com.skynet.capture.data.model.BreakpointRule
@@ -70,6 +71,7 @@ data class SkyNetUiState(
     val totalFlows: Int = 0,
     val filterState: CaptureFilterState = CaptureFilterState(),
     val filterSyntaxWarning: String? = null,
+    val isSearchingContent: Boolean = false,
     val savedFilterPresets: List<FilterPreset> = emptyList(),
 
     // Detail & Replay
@@ -125,7 +127,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var pollingJob: Job? = null
     private var bypassHotReloadJob: Job? = null
     private var filterJob: Job? = null
+    private var remoteSearchJob: Job? = null
     private var appsLoadedOnce: Boolean = false
+
+    // Latest flow list returned by daemon matching the active RemoteContentQuery
+    @Volatile
+    private var serverFilteredFlows: List<FlowSummary> = emptyList()
+    @Volatile
+    private var lastRemoteQuery: RemoteContentQuery = RemoteContentQuery()
 
     init {
         // Keep constructor and first frame free of blocking disk I/O and su forks.
@@ -428,58 +437,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun fetchFlowsOnce() {
         viewModelScope.launch {
+            val requestFilter = _uiState.value.filterState
+            val remote = FlowFilterEngine.extractRemoteContentQuery(requestFilter)
             val res = apiClient.getFlows(
                 sinceId = 0L,
-                limit = 1000
+                limit = 1000,
+                bodyQuery = remote.bodyQ,
+                reqBodyQuery = remote.reqBodyQ,
+                resBodyQuery = remote.resBodyQ,
+                headerQuery = remote.headerQ,
+                reqHeaderQuery = remote.reqHeaderQ,
+                resHeaderQuery = remote.resHeaderQ
             )
             res.onSuccess { data ->
-                val snapshotFilter = _uiState.value.filterState
+                val latestFilter = _uiState.value.filterState
+                val latestRemote = FlowFilterEngine.extractRemoteContentQuery(latestFilter)
+                if (latestRemote != remote) {
+                    // Discard stale response if user already changed body/header query
+                    return@onSuccess
+                }
+
+                serverFilteredFlows = data.flows
+                lastRemoteQuery = remote
+
                 val filtered = withContext(Dispatchers.Default) {
-                    FlowFilterEngine.filterFlows(data.flows, snapshotFilter) { uid ->
+                    FlowFilterEngine.filterFlows(data.flows, latestFilter) { uid ->
                         appInfoCache.getAppInfoForUid(uid)
                     }
                 }
-                var needsRefilter = false
                 _uiState.update { cur ->
-                    if (cur.filterState == snapshotFilter) {
+                    val nextRaw = if (remote.isEmpty) data.flows else cur.rawFlows
+                    val nextTotal = if (remote.isEmpty) data.total else maxOf(cur.totalFlows, data.total)
+                    if (cur.filterState == latestFilter) {
                         cur.copy(
                             isDaemonOnline = true,
-                            rawFlows = data.flows,
+                            rawFlows = nextRaw,
                             flows = filtered.flows,
-                            totalFlows = data.total,
-                            filterSyntaxWarning = filtered.syntaxWarning
+                            totalFlows = nextTotal,
+                            filterSyntaxWarning = filtered.syntaxWarning,
+                            isSearchingContent = false
                         )
                     } else {
-                        needsRefilter = true
                         cur.copy(
                             isDaemonOnline = true,
-                            rawFlows = data.flows,
-                            totalFlows = data.total
+                            rawFlows = nextRaw,
+                            totalFlows = nextTotal,
+                            isSearchingContent = false
                         )
                     }
                 }
-                if (needsRefilter) {
+                if (_uiState.value.filterState != latestFilter) {
                     applyFilterStateChange { it }
                 }
                 val visibleUids = data.flows.asSequence().map { it.uid }.distinct().take(32).toList()
                 if (visibleUids.isNotEmpty()) {
                     launch { appInfoCache.warmUpUids(visibleUids, loadIcons = true) }
                 }
-                if (_uiState.value.isCapturing) {
+                if (remote.isEmpty && _uiState.value.isCapturing) {
                     CaptureForegroundService.updateCount(appContext, data.total)
                 }
+            }.onFailure {
+                _uiState.update { it.copy(isSearchingContent = false) }
             }
         }
     }
 
     private fun applyFilterStateChange(transform: (CaptureFilterState) -> CaptureFilterState) {
-        val nextFilter = transform(_uiState.value.filterState)
-        val raw = _uiState.value.rawFlows
-        _uiState.update { it.copy(filterState = nextFilter) }
+        val prevFilter = _uiState.value.filterState
+        val nextFilter = transform(prevFilter)
+        val prevRemote = FlowFilterEngine.extractRemoteContentQuery(prevFilter)
+        val nextRemote = FlowFilterEngine.extractRemoteContentQuery(nextFilter)
+        val remoteChanged = prevRemote != nextRemote
+
+        _uiState.update {
+            it.copy(
+                filterState = nextFilter,
+                isSearchingContent = if (remoteChanged && !nextRemote.isEmpty) true else it.isSearchingContent
+            )
+        }
+
+        if (remoteChanged) {
+            remoteSearchJob?.cancel()
+            remoteSearchJob = viewModelScope.launch {
+                if (!nextRemote.isEmpty) {
+                    delay(220L)
+                }
+                fetchFlowsOnce()
+            }
+            if (!nextRemote.isEmpty) {
+                return
+            }
+        }
+
+        val source = if (lastRemoteQuery == nextRemote) serverFilteredFlows else _uiState.value.rawFlows
         filterJob?.cancel()
         filterJob = viewModelScope.launch {
             val filtered = withContext(Dispatchers.Default) {
-                FlowFilterEngine.filterFlows(raw, nextFilter) { uid ->
+                FlowFilterEngine.filterFlows(source, nextFilter) { uid ->
                     appInfoCache.getAppInfoForUid(uid)
                 }
             }
@@ -629,6 +683,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = apiClient.clearFlows()
             res.onSuccess {
+                serverFilteredFlows = emptyList()
                 _uiState.update { s -> s.copy(rawFlows = emptyList(), flows = emptyList(), totalFlows = 0) }
                 if (_uiState.value.isCapturing) {
                     CaptureForegroundService.updateCount(appContext, 0)

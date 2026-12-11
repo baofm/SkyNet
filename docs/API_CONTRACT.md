@@ -60,7 +60,7 @@ Response `200 OK`:
 ```
 
 ## 3. Flows List & Search
-`GET /api/flows?since_id=0&limit=100&q=&method=&status_group=&uid=`
+`GET /api/flows?since_id=0&limit=100&q=&method=&status_group=&uid=&body_q=&req_body_q=&res_body_q=&header_q=&req_header_q=&res_header_q=`
 
 Query params (all optional):
 - `since_id`: integer (return flows with `id > since_id`, ordered by `id DESC` or `ASC` - default newest first when `since_id=0`, or ascending when `since_id > 0`)
@@ -69,6 +69,12 @@ Query params (all optional):
 - `method`: e.g. `GET`, `POST`
 - `status_group`: `2xx`, `3xx`, `4xx`, `5xx`, `err`
 - `uid`: integer UID filter
+- `body_q`: substring filter matching `req_body_text`, `res_body_text`, or WebSocket `ws_frames[].payload_text` (case-insensitive)
+- `req_body_q`: substring filter matching `req_body_text` only
+- `res_body_q`: substring filter matching `res_body_text` only
+- `header_q`: substring filter matching `req_headers` or `res_headers` (key, value, or `key: value`)
+- `req_header_q`: substring filter matching `req_headers` only
+- `res_header_q`: substring filter matching `res_headers` only
 
 Response `200 OK`:
 ```json

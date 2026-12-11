@@ -210,6 +210,12 @@ struct FlowsQuery {
     method: Option<String>,
     status_group: Option<String>,
     uid: Option<String>,
+    body_q: Option<String>,
+    req_body_q: Option<String>,
+    res_body_q: Option<String>,
+    header_q: Option<String>,
+    req_header_q: Option<String>,
+    res_header_q: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -240,6 +246,12 @@ async fn list_flows(
             .uid
             .as_deref()
             .and_then(|s| s.trim().parse::<u32>().ok()),
+        body_q: q.body_q,
+        req_body_q: q.req_body_q,
+        res_body_q: q.res_body_q,
+        header_q: q.header_q,
+        req_header_q: q.req_header_q,
+        res_header_q: q.res_header_q,
     };
 
     let (flows, total) = state.store.query(&filter);

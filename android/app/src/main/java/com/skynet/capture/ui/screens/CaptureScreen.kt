@@ -49,6 +49,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -214,7 +215,7 @@ fun CaptureScreen(
                 placeholder = {
                     Text(
                         text = if (filter.useRegex) "正则过滤 URL / Host / Path..."
-                        else "过滤 URL / ~d 域名 / ~t json / !~a / -排除",
+                        else "过滤 URL / ~b 正文 / ~bq 请求体 / ~bs 响应体 / !~a",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -379,7 +380,15 @@ fun CaptureScreen(
                 )
             }
 
-            HorizontalDivider()
+            if (state.isSearchingContent) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                )
+            } else {
+                HorizontalDivider()
+            }
 
             if (state.flows.isEmpty()) {
                 Box(
@@ -539,6 +548,26 @@ private fun ActiveFilterSummaryBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (filter.bodyQuery.isNotBlank()) {
+                RemovableTinyChip("正文: ${filter.bodyQuery}") {
+                    onUpdateFilter(filter.copy(bodyQuery = ""))
+                }
+            }
+            if (filter.reqBodyQuery.isNotBlank()) {
+                RemovableTinyChip("请求体: ${filter.reqBodyQuery}") {
+                    onUpdateFilter(filter.copy(reqBodyQuery = ""))
+                }
+            }
+            if (filter.resBodyQuery.isNotBlank()) {
+                RemovableTinyChip("响应体: ${filter.resBodyQuery}") {
+                    onUpdateFilter(filter.copy(resBodyQuery = ""))
+                }
+            }
+            if (filter.headerQuery.isNotBlank()) {
+                RemovableTinyChip("Header: ${filter.headerQuery}") {
+                    onUpdateFilter(filter.copy(headerQuery = ""))
+                }
+            }
             if (filter.invertMatch) {
                 RemovableTinyChip("反向过滤") { onUpdateFilter(filter.copy(invertMatch = false)) }
             }
@@ -849,6 +878,90 @@ private fun AdvancedFilterSheet(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                // 0. Body & Header Content Search (server-side in daemon)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionTitle("请求体 / 响应体 / Header 关键字搜索")
+                    OutlinedTextField(
+                        value = filterState.bodyQuery,
+                        onValueChange = { onUpdateFilter(filterState.copy(bodyQuery = it)) },
+                        label = { Text("正文关键字（请求体 + 响应体 + WS，等价 ~b）", fontSize = 12.sp) },
+                        placeholder = { Text("如 order_id、token 或中文关键词", fontSize = 12.sp) },
+                        singleLine = true,
+                        trailingIcon = {
+                            if (filterState.bodyQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { onUpdateFilter(filterState.copy(bodyQuery = "")) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(Icons.Default.Clear, contentDescription = "清除", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = filterState.reqBodyQuery,
+                            onValueChange = { onUpdateFilter(filterState.copy(reqBodyQuery = it)) },
+                            label = { Text("仅请求体 (~bq)", fontSize = 12.sp) },
+                            singleLine = true,
+                            trailingIcon = {
+                                if (filterState.reqBodyQuery.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { onUpdateFilter(filterState.copy(reqBodyQuery = "")) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Default.Clear, contentDescription = "清除", modifier = Modifier.size(15.dp))
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                        )
+                        OutlinedTextField(
+                            value = filterState.resBodyQuery,
+                            onValueChange = { onUpdateFilter(filterState.copy(resBodyQuery = it)) },
+                            label = { Text("仅响应体 (~bs)", fontSize = 12.sp) },
+                            singleLine = true,
+                            trailingIcon = {
+                                if (filterState.resBodyQuery.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { onUpdateFilter(filterState.copy(resBodyQuery = "")) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Default.Clear, contentDescription = "清除", modifier = Modifier.size(15.dp))
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = filterState.headerQuery,
+                        onValueChange = { onUpdateFilter(filterState.copy(headerQuery = it)) },
+                        label = { Text("Header 关键字（请求头 / 响应头，等价 ~h）", fontSize = 12.sp) },
+                        placeholder = { Text("如 Authorization、Cookie、X-Trace-Id", fontSize = 12.sp) },
+                        singleLine = true,
+                        trailingIcon = {
+                            if (filterState.headerQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { onUpdateFilter(filterState.copy(headerQuery = "")) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(Icons.Default.Clear, contentDescription = "清除", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                    )
+                }
+
                 // 1. Presets
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
@@ -1319,7 +1432,7 @@ private fun FilterSyntaxHelpDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "兼容 mitmproxy（~d / ~u / ~m / ~c / ~t / !~a）与 Charles/DevTools（host: / status: / -排除）语法：",
+                    text = "兼容 mitmproxy（~b / ~bq / ~bs / ~h / ~d / ~u / ~m / ~c / ~t / !~a）与键值（body: / host: / status: / -排除）语法：",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

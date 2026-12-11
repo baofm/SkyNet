@@ -26,6 +26,10 @@ data class FilterPreset(
     val id: String,
     val name: String,
     val query: String = "",
+    val bodyQuery: String = "",
+    val reqBodyQuery: String = "",
+    val resBodyQuery: String = "",
+    val headerQuery: String = "",
     val hideAssets: Boolean = false,
     val onlyRewritten: Boolean = false,
     val useRegex: Boolean = false,
@@ -41,8 +45,29 @@ data class FilterPreset(
     val builtIn: Boolean = false
 )
 
+data class RemoteContentQuery(
+    val bodyQ: String = "",
+    val reqBodyQ: String = "",
+    val resBodyQ: String = "",
+    val headerQ: String = "",
+    val reqHeaderQ: String = "",
+    val resHeaderQ: String = ""
+) {
+    val isEmpty: Boolean
+        get() = bodyQ.isEmpty() &&
+            reqBodyQ.isEmpty() &&
+            resBodyQ.isEmpty() &&
+            headerQ.isEmpty() &&
+            reqHeaderQ.isEmpty() &&
+            resHeaderQ.isEmpty()
+}
+
 data class CaptureFilterState(
     val query: String = "",
+    val bodyQuery: String = "",
+    val reqBodyQuery: String = "",
+    val resBodyQuery: String = "",
+    val headerQuery: String = "",
     val useRegex: Boolean = false,
     val invertMatch: Boolean = false,
     val hideAssets: Boolean = false,
@@ -59,6 +84,10 @@ data class CaptureFilterState(
 ) {
     val hasActiveFilters: Boolean
         get() = query.isNotBlank() ||
+            bodyQuery.isNotBlank() ||
+            reqBodyQuery.isNotBlank() ||
+            resBodyQuery.isNotBlank() ||
+            headerQuery.isNotBlank() ||
             invertMatch ||
             hideAssets ||
             onlyRewritten ||
@@ -75,6 +104,10 @@ data class CaptureFilterState(
     val activeAdvancedCount: Int
         get() {
             var count = 0
+            if (bodyQuery.isNotBlank()) count++
+            if (reqBodyQuery.isNotBlank()) count++
+            if (resBodyQuery.isNotBlank()) count++
+            if (headerQuery.isNotBlank()) count++
             if (useRegex) count++
             if (invertMatch) count++
             if (hideAssets) count++
@@ -95,6 +128,10 @@ data class CaptureFilterState(
         id = id,
         name = name,
         query = query,
+        bodyQuery = bodyQuery,
+        reqBodyQuery = reqBodyQuery,
+        resBodyQuery = resBodyQuery,
+        headerQuery = headerQuery,
         hideAssets = hideAssets,
         onlyRewritten = onlyRewritten,
         useRegex = useRegex,
@@ -113,6 +150,10 @@ data class CaptureFilterState(
     companion object {
         fun fromPreset(preset: FilterPreset): CaptureFilterState = CaptureFilterState(
             query = preset.query,
+            bodyQuery = preset.bodyQuery,
+            reqBodyQuery = preset.reqBodyQuery,
+            resBodyQuery = preset.resBodyQuery,
+            headerQuery = preset.headerQuery,
             useRegex = preset.useRegex,
             invertMatch = preset.invertMatch,
             hideAssets = preset.hideAssets,
@@ -197,6 +238,10 @@ object FlowFilterEngine {
     )
 
     val SYNTAX_HELP_ITEMS: List<SyntaxHelpItem> = listOf(
+        SyntaxHelpItem("~b <关键字>", "搜索请求体 / 响应体 / WS 帧正文", "~b "),
+        SyntaxHelpItem("~bq <关键字>", "仅搜索请求体 (Request Body)", "~bq "),
+        SyntaxHelpItem("~bs <关键字>", "仅搜索响应体 (Response Body)", "~bs "),
+        SyntaxHelpItem("~h <关键字>", "搜索请求头 / 响应头 (~hq 请求头 / ~hs 响应头)", "~h "),
         SyntaxHelpItem("!~a", "隐藏静态资源（图片/JS/CSS/字体/音视频）", "!~a"),
         SyntaxHelpItem("~d <域名>", "按域名/Host 过滤（支持 * 通配符和正则）", "~d api"),
         SyntaxHelpItem("~u <路径>", "按完整 URL 匹配", "~u /v1/"),
@@ -207,9 +252,109 @@ object FlowFilterEngine {
         SyntaxHelpItem("~dur >500", "按耗时过滤（支持 > >= < <=）", "~dur >500"),
         SyntaxHelpItem("~s >50k", "按响应大小过滤（支持 b/k/m 单位）", "~s >50k"),
         SyntaxHelpItem("~app <名称>", "按应用名 / 包名 / UID 过滤", "~app "),
-        SyntaxHelpItem("-关键词", "快速排除（Charles/搜索风格）", "-log -metrics"),
+        SyntaxHelpItem("-关键词", "快速排除（搜索风格）", "-log -metrics"),
         SyntaxHelpItem("组合逻辑", "空格/& 表示且，| 表示或，! 表示非，支持 ()", "(~m POST | ~m PUT) & !~a")
     )
+
+    /**
+     * Extracts body/header search clauses from both structured filter inputs and
+     * mitmproxy/Charles query tokens (`~b`, `~bq`, `~bs`, `~h`, `~hq`, `~hs`,
+     * `body:`, `reqbody:`, `resbody:`, `header:`, `reqheader:`, `resheader:`)
+     * so the daemon can evaluate them server-side without transferring huge bodies.
+     */
+    fun extractRemoteContentQuery(state: CaptureFilterState): RemoteContentQuery {
+        var bodyQ = state.bodyQuery.trim()
+        var reqBodyQ = state.reqBodyQuery.trim()
+        var resBodyQ = state.resBodyQuery.trim()
+        var headerQ = state.headerQuery.trim()
+        var reqHeaderQ = ""
+        var resHeaderQ = ""
+
+        val trimmed = state.query.trim()
+        if (trimmed.isNotEmpty()) {
+            val tokens = tokenize(trimmed)
+            var i = 0
+            while (i < tokens.size) {
+                val tok = tokens[i]
+                if (tok is Token.Word && !tok.quoted) {
+                    val raw = tok.text
+                    val lower = raw.lowercase()
+                    val nextWord = (tokens.getOrNull(i + 1) as? Token.Word)?.text?.trim().orEmpty()
+                    when (lower) {
+                        "~b", "~body" -> {
+                            if (nextWord.isNotEmpty()) {
+                                if (bodyQ.isEmpty()) bodyQ = nextWord
+                                i += 2
+                                continue
+                            }
+                        }
+                        "~bq", "~reqbody" -> {
+                            if (nextWord.isNotEmpty()) {
+                                if (reqBodyQ.isEmpty()) reqBodyQ = nextWord
+                                i += 2
+                                continue
+                            }
+                        }
+                        "~bs", "~resbody" -> {
+                            if (nextWord.isNotEmpty()) {
+                                if (resBodyQ.isEmpty()) resBodyQ = nextWord
+                                i += 2
+                                continue
+                            }
+                        }
+                        "~h", "~header" -> {
+                            if (nextWord.isNotEmpty()) {
+                                if (headerQ.isEmpty()) headerQ = nextWord
+                                i += 2
+                                continue
+                            }
+                        }
+                        "~hq", "~reqheader" -> {
+                            if (nextWord.isNotEmpty()) {
+                                if (reqHeaderQ.isEmpty()) reqHeaderQ = nextWord
+                                i += 2
+                                continue
+                            }
+                        }
+                        "~hs", "~resheader" -> {
+                            if (nextWord.isNotEmpty()) {
+                                if (resHeaderQ.isEmpty()) resHeaderQ = nextWord
+                                i += 2
+                                continue
+                            }
+                        }
+                        else -> {
+                            val colonIdx = raw.indexOf(':')
+                            if (colonIdx in 1 until raw.length - 1) {
+                                val k = raw.substring(0, colonIdx).lowercase()
+                                val v = raw.substring(colonIdx + 1).trim()
+                                if (v.isNotEmpty()) {
+                                    when (k) {
+                                        "body" -> if (bodyQ.isEmpty()) bodyQ = v
+                                        "reqbody", "requestbody" -> if (reqBodyQ.isEmpty()) reqBodyQ = v
+                                        "resbody", "responsebody" -> if (resBodyQ.isEmpty()) resBodyQ = v
+                                        "header", "headers" -> if (headerQ.isEmpty()) headerQ = v
+                                        "reqheader" -> if (reqHeaderQ.isEmpty()) reqHeaderQ = v
+                                        "resheader" -> if (resHeaderQ.isEmpty()) resHeaderQ = v
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+        }
+
+        return RemoteContentQuery(
+            bodyQ = bodyQ,
+            reqBodyQ = reqBodyQ,
+            resBodyQ = resBodyQ,
+            headerQ = headerQ,
+            reqHeaderQ = reqHeaderQ,
+            resHeaderQ = resHeaderQ
+        )
+    }
 
     private val STATIC_EXTENSIONS = setOf(
         "js", "mjs", "cjs", "css", "map",
@@ -443,6 +588,12 @@ object FlowFilterEngine {
             q.contains("app:") ||
             q.contains("dur:") ||
             q.contains("size:") ||
+            q.contains("body:") ||
+            q.contains("reqbody:") ||
+            q.contains("resbody:") ||
+            q.contains("header:") ||
+            q.contains("reqheader:") ||
+            q.contains("resheader:") ||
             q.contains("is:")
     }
 
@@ -657,6 +808,12 @@ object FlowFilterEngine {
         private fun parseMitmFilter(op: String): FilterNode {
             val lower = op.lowercase()
             return when (lower) {
+                "~b", "~body", "~bq", "~reqbody", "~bs", "~resbody",
+                "~h", "~header", "~hq", "~reqheader", "~hs", "~resheader" -> {
+                    // Handled server-side by daemon FlowStore::query via RemoteContentQuery
+                    consumeArg()
+                    MATCH_ALL
+                }
                 "~all" -> MATCH_ALL
                 "~e", "~err" -> FilterNode { flow, _ -> !flow.error.isNullOrBlank() || flow.status == 0 }
                 "~a", "~asset" -> FilterNode { flow, _ -> isStaticAsset(flow) }
@@ -717,6 +874,8 @@ object FlowFilterEngine {
 
         private fun buildKeyValueNode(key: String, value: String): FilterNode? {
             return when (key) {
+                "body", "reqbody", "requestbody", "resbody", "responsebody",
+                "header", "headers", "reqheader", "resheader" -> MATCH_ALL
                 "host", "domain" -> {
                     val m = compileHostPattern(value)
                     FilterNode { flow, _ -> m.matches(flow.host) }

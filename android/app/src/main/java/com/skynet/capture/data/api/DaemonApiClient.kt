@@ -71,7 +71,13 @@ class DaemonApiClient(
         query: String = "",
         method: String = "",
         statusGroup: String = "",
-        uid: Int? = null
+        uid: Int? = null,
+        bodyQuery: String = "",
+        reqBodyQuery: String = "",
+        resBodyQuery: String = "",
+        headerQuery: String = "",
+        reqHeaderQuery: String = "",
+        resHeaderQuery: String = ""
     ): Result<FlowsResponse> = withContext(Dispatchers.IO) {
         runCatching {
             val urlBuilder = "$baseUrl/api/flows".toHttpUrl().newBuilder()
@@ -81,6 +87,12 @@ class DaemonApiClient(
             if (method.isNotBlank()) urlBuilder.addQueryParameter("method", method)
             if (statusGroup.isNotBlank()) urlBuilder.addQueryParameter("status_group", statusGroup)
             if (uid != null && uid >= 0) urlBuilder.addQueryParameter("uid", uid.toString())
+            if (bodyQuery.isNotBlank()) urlBuilder.addQueryParameter("body_q", bodyQuery)
+            if (reqBodyQuery.isNotBlank()) urlBuilder.addQueryParameter("req_body_q", reqBodyQuery)
+            if (resBodyQuery.isNotBlank()) urlBuilder.addQueryParameter("res_body_q", resBodyQuery)
+            if (headerQuery.isNotBlank()) urlBuilder.addQueryParameter("header_q", headerQuery)
+            if (reqHeaderQuery.isNotBlank()) urlBuilder.addQueryParameter("req_header_q", reqHeaderQuery)
+            if (resHeaderQuery.isNotBlank()) urlBuilder.addQueryParameter("res_header_q", resHeaderQuery)
 
             val req = Request.Builder()
                 .url(urlBuilder.build())

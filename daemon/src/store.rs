@@ -116,6 +116,12 @@ pub struct FlowFilter {
     pub method: Option<String>,
     pub status_group: Option<String>,
     pub uid: Option<u32>,
+    pub body_q: Option<String>,
+    pub req_body_q: Option<String>,
+    pub res_body_q: Option<String>,
+    pub header_q: Option<String>,
+    pub req_header_q: Option<String>,
+    pub res_header_q: Option<String>,
 }
 
 pub struct NewFlow {
@@ -253,12 +259,13 @@ impl FlowStore {
         } else {
             filter.limit.min(1000)
         };
-        let q_lower = filter
-            .q
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
+        let q_lower = normalize_needle(filter.q.as_deref());
+        let body_q = normalize_needle(filter.body_q.as_deref());
+        let req_body_q = normalize_needle(filter.req_body_q.as_deref());
+        let res_body_q = normalize_needle(filter.res_body_q.as_deref());
+        let header_q = normalize_needle(filter.header_q.as_deref());
+        let req_header_q = normalize_needle(filter.req_header_q.as_deref());
+        let res_header_q = normalize_needle(filter.res_header_q.as_deref());
         let method_upper = filter
             .method
             .as_deref()
@@ -302,10 +309,47 @@ impl FlowStore {
                 }
             }
             if let Some(ref q) = q_lower {
-                if !f.url.to_ascii_lowercase().contains(q)
-                    && !f.host.to_ascii_lowercase().contains(q)
-                    && !f.path.to_ascii_lowercase().contains(q)
+                if !contains_ignore_case(&f.url, q)
+                    && !contains_ignore_case(&f.host, q)
+                    && !contains_ignore_case(&f.path, q)
                 {
+                    return false;
+                }
+            }
+            if let Some(ref bq) = req_body_q {
+                if !contains_ignore_case(&f.req_body_text, bq) {
+                    return false;
+                }
+            }
+            if let Some(ref bq) = res_body_q {
+                if !contains_ignore_case(&f.res_body_text, bq) {
+                    return false;
+                }
+            }
+            if let Some(ref bq) = body_q {
+                let in_req = contains_ignore_case(&f.req_body_text, bq);
+                let in_res = !in_req && contains_ignore_case(&f.res_body_text, bq);
+                let in_ws = !in_req
+                    && !in_res
+                    && f.ws_frames
+                        .iter()
+                        .any(|fr| contains_ignore_case(&fr.payload_text, bq));
+                if !in_req && !in_res && !in_ws {
+                    return false;
+                }
+            }
+            if let Some(ref hq) = req_header_q {
+                if !headers_contain(&f.req_headers, hq) {
+                    return false;
+                }
+            }
+            if let Some(ref hq) = res_header_q {
+                if !headers_contain(&f.res_headers, hq) {
+                    return false;
+                }
+            }
+            if let Some(ref hq) = header_q {
+                if !headers_contain(&f.req_headers, hq) && !headers_contain(&f.res_headers, hq) {
                     return false;
                 }
             }
@@ -540,6 +584,63 @@ pub fn now_timestamp_ms() -> i64 {
     (now.unix_timestamp_nanos() / 1_000_000) as i64
 }
 
+fn normalize_needle(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase())
+}
+
+/// Zero-allocation ASCII case-insensitive substring check with Unicode fallback.
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    if needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        let first_lo = n[0];
+        let first_hi = first_lo.to_ascii_uppercase();
+        let last_start = h.len() - n.len();
+        let mut i = 0;
+        while i <= last_start {
+            let b = h[i];
+            if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    // Non-ASCII needle (e.g. CJK): fast direct check first, then lowercase fallback if mixed case
+    if haystack.contains(needle_lower) {
+        return true;
+    }
+    if needle_lower.chars().any(|c| c.is_ascii_alphabetic()) {
+        haystack.to_lowercase().contains(needle_lower)
+    } else {
+        false
+    }
+}
+
+fn headers_contain(headers: &[(String, String)], needle_lower: &str) -> bool {
+    for (k, v) in headers {
+        if contains_ignore_case(k, needle_lower) || contains_ignore_case(v, needle_lower) {
+            return true;
+        }
+        // Also support searching "key: value" patterns like "authorization: bearer"
+        if needle_lower.contains(':') {
+            let combined = format!("{k}: {v}");
+            if contains_ignore_case(&combined, needle_lower) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,5 +732,116 @@ mod tests {
 
         assert_eq!(store.clear(), 3);
         assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn test_body_and_header_search() {
+        let store = FlowStore::new(10);
+
+        store.insert(NewFlow {
+            uid: Some(10001),
+            method: "POST".into(),
+            scheme: "https".into(),
+            host: "api.shop.com".into(),
+            port: 443,
+            path: "/v1/order".into(),
+            url: "https://api.shop.com/v1/order".into(),
+            protocol: "HTTP/1.1".into(),
+            status: 200,
+            remote_addr: "1.1.1.1:443".into(),
+            req_headers: vec![
+                ("Authorization".into(), "Bearer SecretToken123".into()),
+                ("Content-Type".into(), "application/json".into()),
+            ],
+            res_headers: vec![("X-Trace-Id".into(), "trace-abc-999".into())],
+            req_body: r#"{"sku":"IPHONE16","remark":"加急发货"}"#.as_bytes().to_vec(),
+            res_body: r#"{"code":0,"orderId":"ORD_8888","msg":"创建订单成功"}"#
+                .as_bytes()
+                .to_vec(),
+            req_size: 40,
+            res_size: 55,
+            duration_ms: 88,
+            timestamp_ms: 1733754800000,
+            error: None,
+            rewritten: false,
+            matched_rule: None,
+        });
+
+        let ws_id = store.insert(NewFlow {
+            uid: Some(10002),
+            method: "GET".into(),
+            scheme: "wss".into(),
+            host: "ws.chat.com".into(),
+            port: 443,
+            path: "/socket".into(),
+            url: "wss://ws.chat.com/socket".into(),
+            protocol: "WSS".into(),
+            status: 101,
+            remote_addr: "2.2.2.2:443".into(),
+            req_headers: vec![],
+            res_headers: vec![],
+            req_body: vec![],
+            res_body: vec![],
+            req_size: 0,
+            res_size: 0,
+            duration_ms: 10,
+            timestamp_ms: 1733754801000,
+            error: None,
+            rewritten: false,
+            matched_rule: None,
+        });
+        store.append_ws_frame(
+            ws_id,
+            WsFrame {
+                id: 0,
+                direction: "recv".into(),
+                opcode: "text".into(),
+                payload_text: r#"{"event":"ping_pong"}"#.into(),
+                size: 21,
+                timestamp_ms: 1733754801100,
+            },
+        );
+
+        // Request body search (ASCII case-insensitive + CJK)
+        let (res, total) = store.query(&FlowFilter {
+            req_body_q: Some("iphone16".into()),
+            ..Default::default()
+        });
+        assert_eq!(total, 1);
+        assert_eq!(res[0].host, "api.shop.com");
+
+        let (_, total_cjk) = store.query(&FlowFilter {
+            req_body_q: Some("加急发货".into()),
+            ..Default::default()
+        });
+        assert_eq!(total_cjk, 1);
+
+        // Response body search
+        let (_, total_res) = store.query(&FlowFilter {
+            res_body_q: Some("ord_8888".into()),
+            ..Default::default()
+        });
+        assert_eq!(total_res, 1);
+
+        // Unified body search matches req, res, and WS frames
+        let (ws_matches, total_ws) = store.query(&FlowFilter {
+            body_q: Some("PING_PONG".into()),
+            ..Default::default()
+        });
+        assert_eq!(total_ws, 1);
+        assert_eq!(ws_matches[0].id, ws_id);
+
+        // Header search
+        let (_, total_hdr) = store.query(&FlowFilter {
+            req_header_q: Some("authorization: bearer".into()),
+            ..Default::default()
+        });
+        assert_eq!(total_hdr, 1);
+
+        let (_, total_res_hdr) = store.query(&FlowFilter {
+            res_header_q: Some("trace-abc".into()),
+            ..Default::default()
+        });
+        assert_eq!(total_res_hdr, 1);
     }
 }
