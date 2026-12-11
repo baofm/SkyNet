@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -134,6 +135,7 @@ fun CaptureScreen(
     var longPressedFlow by remember { mutableStateOf<FlowSummary?>(null) }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = {
@@ -815,7 +817,7 @@ private fun AdvancedFilterSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "高级过滤（Charles / mitmproxy）",
+                    text = "高级过滤",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -892,7 +894,7 @@ private fun AdvancedFilterSheet(
 
                 // 2. Focus & Exclude Hosts (Charles style)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionTitle("域名聚焦 / 排除（Charles Focus / Exclude）")
+                    SectionTitle("域名聚焦 / 排除 (Focus / Exclude)")
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
