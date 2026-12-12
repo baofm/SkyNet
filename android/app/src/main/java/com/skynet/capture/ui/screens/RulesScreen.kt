@@ -62,7 +62,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -579,7 +582,6 @@ private fun CreateRewriteRuleDialog(
     onDismiss: () -> Unit,
     onConfirm: (CreateRewriteRuleRequest) -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var name by remember { mutableStateOf("") }
     var urlPattern by remember { mutableStateOf("") }
     var method by remember { mutableStateOf("") }
@@ -604,17 +606,36 @@ private fun CreateRewriteRuleDialog(
     }
     val canSave = urlPattern.isNotBlank() && (actionType != "map_remote" || mapRemoteUrl.isNotBlank())
 
-    ModalBottomSheet(
+    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.72f).dp
+
+    Dialog(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        dragHandle = null
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
-        Column(
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .imePadding()
+                .fillMaxSize()
+                .clickable(onClick = onDismiss),
+            contentAlignment = Alignment.BottomCenter
         ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = maxSheetHeight)
+                    .clickable(enabled = false, onClick = {}),
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 6.dp
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .imePadding()
+                ) {
             // Header bar
             Row(
                 modifier = Modifier
@@ -646,8 +667,8 @@ private fun CreateRewriteRuleDialog(
                     .fillMaxWidth()
                     .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 // 1. Action Type Section
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -793,8 +814,8 @@ private fun CreateRewriteRuleDialog(
                                     value = mockBody,
                                     onValueChange = { mockBody = it },
                                     label = { Text("Mock 响应体 (Body)") },
-                                    minLines = 4,
-                                    maxLines = 8,
+                                    minLines = 3,
+                                    maxLines = 5,
                                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                                     shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier.fillMaxWidth()
@@ -1005,6 +1026,8 @@ private fun CreateRewriteRuleDialog(
                     modifier = Modifier.weight(1.6f)
                 ) {
                     Text("保存规则")
+                }
+            }
                 }
             }
         }
