@@ -193,6 +193,9 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
                     onFlowClick = { id -> viewModel.openFlowDetail(id) },
                     onToggleFloatingWindow = handleToggleFloatingWindow,
                     onOpenPendingBreakpoint = { showBreakpointDialog = true },
+                    onStartDaemon = { viewModel.startDaemon() },
+                    onNavigateToApps = { currentTab = 2 },
+                    onNavigateToTools = { currentTab = 3 },
                     onShowToast = { msg ->
                         android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
                     }

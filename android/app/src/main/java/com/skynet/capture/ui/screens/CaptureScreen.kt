@@ -3,6 +3,7 @@ package com.skynet.capture.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -122,6 +123,9 @@ fun CaptureScreen(
     onFlowClick: (Long) -> Unit,
     onToggleFloatingWindow: () -> Unit,
     onOpenPendingBreakpoint: () -> Unit,
+    onStartDaemon: () -> Unit,
+    onNavigateToApps: () -> Unit,
+    onNavigateToTools: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -129,7 +133,19 @@ fun CaptureScreen(
     var showAdvancedSheet by remember { mutableStateOf(false) }
     var showSyntaxHelp by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
+    var showClearConfirm by remember { mutableStateOf(false) }
     var longPressedFlow by remember { mutableStateOf<FlowSummary?>(null) }
+
+    val statusDotColor = when {
+        !state.isDaemonOnline -> MaterialTheme.colorScheme.error
+        state.isCapturing -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val modeLabel = when (state.captureMode) {
+        "whitelist" -> "白名单 ${state.selectedUids.size} 应用"
+        "blacklist" -> "黑名单排除 ${state.selectedUids.size}"
+        else -> "全局捕获"
+    }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -137,22 +153,35 @@ fun CaptureScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text("SkyNet 抓包", fontWeight = FontWeight.SemiBold)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(statusDotColor)
+                            )
+                            Text("SkyNet", fontWeight = FontWeight.Bold)
+                        }
                         val countDesc = if (filter.hasActiveFilters) {
-                            "筛选 ${state.flows.size} / ${state.rawFlows.size} 条"
+                            "筛选 ${state.flows.size}/${state.rawFlows.size}"
                         } else {
                             "${state.totalFlows} 条"
                         }
                         val statusText = when {
                             !state.isDaemonOnline -> "Daemon 未连接"
-                            state.isCapturing -> "抓包中 · $countDesc (${state.captureMode})"
-                            else -> "已就绪 · $countDesc"
+                            state.isCapturing -> "抓包中 · $countDesc · $modeLabel"
+                            else -> "已就绪 · $countDesc · $modeLabel"
                         }
                         Text(
                             text = statusText,
                             style = MaterialTheme.typography.labelSmall,
                             color = if (state.isCapturing) MaterialTheme.colorScheme.tertiary
-                            else MaterialTheme.colorScheme.onSurfaceVariant
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 },
@@ -168,7 +197,10 @@ fun CaptureScreen(
                     IconButton(onClick = onRefresh) {
                         Icon(Icons.Default.Refresh, contentDescription = "刷新")
                     }
-                    IconButton(onClick = onClearFlows, enabled = state.isDaemonOnline) {
+                    IconButton(
+                        onClick = { showClearConfirm = true },
+                        enabled = state.isDaemonOnline && state.rawFlows.isNotEmpty()
+                    ) {
                         Icon(SkyNetIcons.DeleteSweep, contentDescription = "清空记录")
                     }
                     Box {
@@ -230,6 +262,75 @@ fun CaptureScreen(
                     pendingCount = state.pendingBreakpoints.size,
                     onClick = onOpenPendingBreakpoint
                 )
+            }
+
+            // Actionable guidance banner when daemon is offline or whitelist has no apps selected
+            if (!state.isDaemonOnline) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "本地抓包守护进程未启动",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onNavigateToTools) {
+                            Text("设置")
+                        }
+                        Button(
+                            onClick = onStartDaemon,
+                            enabled = !state.isBusy,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text("启动", fontSize = 12.sp)
+                        }
+                    }
+                }
+            } else if (state.captureMode == "whitelist" && state.selectedUids.isEmpty()) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "白名单模式尚未勾选任何目标应用",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = onNavigateToApps,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text("选择应用", fontSize = 12.sp)
+                        }
+                    }
+                }
             }
 
             // Search & Expression Filter Box (Charles + mitmproxy style)
@@ -422,32 +523,52 @@ fun CaptureScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(horizontal = 24.dp)
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                     ) {
-                        Text(
-                            text = when {
-                                filter.hasActiveFilters && state.rawFlows.isNotEmpty() ->
-                                    "当前过滤条件下无匹配请求（共 ${state.rawFlows.size} 条）"
-                                state.isCapturing -> "等待网络流量..."
-                                else -> "暂无抓包记录"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        if (filter.hasActiveFilters && state.rawFlows.isNotEmpty()) {
-                            OutlinedButton(onClick = onResetFilters) {
-                                Text("重置全部过滤条件")
-                            }
-                        } else {
-                            Text(
-                                text = if (!state.isDaemonOnline) "请先在「工具与设置」中启动 Daemon 或直接点击右下角开始抓包"
-                                else "点击右下角「开始抓包」捕获目标应用 HTTP/HTTPS 请求",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(24.dp)
+                        ) {
+                            Icon(
+                                imageVector = SkyNetIcons.NetworkCheck,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(36.dp)
                             )
+                            Text(
+                                text = when {
+                                    filter.hasActiveFilters && state.rawFlows.isNotEmpty() ->
+                                        "当前过滤条件下无匹配请求（共 ${state.rawFlows.size} 条）"
+                                    state.isCapturing -> "正在监听网络流量..."
+                                    else -> "暂无抓包记录"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (filter.hasActiveFilters && state.rawFlows.isNotEmpty()) {
+                                OutlinedButton(onClick = onResetFilters) {
+                                    Text("重置全部过滤条件")
+                                }
+                            } else {
+                                Text(
+                                    text = when {
+                                        !state.isDaemonOnline -> "先启动本地 Root Daemon，然后点击右下角「开始抓包」。"
+                                        state.captureMode == "whitelist" && state.selectedUids.isEmpty() ->
+                                            "当前为白名单模式，请先在「应用」页勾选需要抓包的目标 App。"
+                                        state.isCapturing -> "切换到目标应用发起网络请求，流量将实时显示在此处。"
+                                        else -> "点击右下角「开始抓包」开始捕获 HTTP/HTTPS/H2/SSE/WebSocket 流量。"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
@@ -469,6 +590,29 @@ fun CaptureScreen(
                 }
             }
         }
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text("清空抓包记录？") },
+            text = { Text("将清除当前已捕获的 ${state.rawFlows.size} 条请求记录，此操作不可撤销。") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearConfirm = false
+                        onClearFlows()
+                    }
+                ) {
+                    Text("确认清空")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) {
+                    Text("取消")
+                }
+            }
+        )
     }
 
     if (showAdvancedSheet) {
@@ -756,6 +900,32 @@ private fun FlowListItem(
                             modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                         )
                     }
+                } else if (flow.protocol.equals("SSE", ignoreCase = true)) {
+                    Surface(
+                        color = Color(0xFF059669).copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(4.dp)
+                    ) {
+                        Text(
+                            text = "SSE",
+                            color = Color(0xFF059669),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+                } else if (flow.protocol.contains("2.0")) {
+                    Surface(
+                        color = Color(0xFF2563EB).copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(4.dp)
+                    ) {
+                        Text(
+                            text = "H2",
+                            color = Color(0xFF2563EB),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.5.dp)
+                        )
+                    }
                 } else if (categoryTag != null) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -807,8 +977,13 @@ private fun FlowListItem(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val appLabel = if (appInfo.appName.isNotBlank() && !appInfo.appName.startsWith("UID ")) {
+                    appInfo.appName
+                } else {
+                    "UID ${flow.uid}"
+                }
                 Text(
-                    text = "${appInfo.appName} (UID ${flow.uid})",
+                    text = appLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -816,11 +991,23 @@ private fun FlowListItem(
                     modifier = Modifier.weight(1f)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "${flow.durationMs}ms · ${BodyFormatter.formatBytes(flow.resSize)} · ${BodyFormatter.formatTimestamp(flow.timestampMs)}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${flow.durationMs}ms",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = if (flow.durationMs >= 1000L) Color(0xFFD97706)
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = if (flow.durationMs >= 1000L) FontWeight.SemiBold else FontWeight.Normal
+                    )
+                    Text(
+                        text = "· ${BodyFormatter.formatBytes(flow.resSize)} · ${BodyFormatter.formatTimestamp(flow.timestampMs)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
     }
