@@ -170,9 +170,15 @@ data class RewriteRule(
     @SerialName("action_type") val actionType: String = "map_local",
     @SerialName("add_req_headers") val addReqHeaders: List<List<String>> = emptyList(),
     @SerialName("add_res_headers") val addResHeaders: List<List<String>> = emptyList(),
+    @SerialName("remove_req_headers") val removeReqHeaders: List<String> = emptyList(),
+    @SerialName("remove_res_headers") val removeResHeaders: List<String> = emptyList(),
     @SerialName("mock_status") val mockStatus: Int = 200,
     @SerialName("mock_content_type") val mockContentType: String = "application/json",
-    @SerialName("mock_body") val mockBody: String = ""
+    @SerialName("mock_body") val mockBody: String = "",
+    @SerialName("map_remote_url") val mapRemoteUrl: String = "",
+    @SerialName("res_body_replace_from") val resBodyReplaceFrom: String = "",
+    @SerialName("res_body_replace_to") val resBodyReplaceTo: String = "",
+    @SerialName("delay_ms") val delayMs: Long = 0L
 )
 
 @Serializable
@@ -189,9 +195,15 @@ data class CreateRewriteRuleRequest(
     @SerialName("action_type") val actionType: String = "map_local",
     @SerialName("add_req_headers") val addReqHeaders: List<List<String>> = emptyList(),
     @SerialName("add_res_headers") val addResHeaders: List<List<String>> = emptyList(),
+    @SerialName("remove_req_headers") val removeReqHeaders: List<String> = emptyList(),
+    @SerialName("remove_res_headers") val removeResHeaders: List<String> = emptyList(),
     @SerialName("mock_status") val mockStatus: Int = 200,
     @SerialName("mock_content_type") val mockContentType: String = "application/json",
-    @SerialName("mock_body") val mockBody: String = ""
+    @SerialName("mock_body") val mockBody: String = "",
+    @SerialName("map_remote_url") val mapRemoteUrl: String = "",
+    @SerialName("res_body_replace_from") val resBodyReplaceFrom: String = "",
+    @SerialName("res_body_replace_to") val resBodyReplaceTo: String = "",
+    @SerialName("delay_ms") val delayMs: Long = 0L
 )
 
 // ---- v1.1 Breakpoint Rules & Pending Breakpoints ----

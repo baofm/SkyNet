@@ -394,14 +394,17 @@ private fun RewriteRulesList(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            val isMock = rule.actionType == "map_local"
-                            val badgeColor = if (isMock) Color(0xFF7C3AED) else Color(0xFF0284C7)
+                            val (badgeLabel, badgeColor) = when (rule.actionType) {
+                                "map_local" -> "MOCK" to Color(0xFF7C3AED)
+                                "map_remote" -> "REMOTE" to Color(0xFF0D9488)
+                                else -> "REWRITE" to Color(0xFF0284C7)
+                            }
                             Surface(
                                 color = badgeColor.copy(alpha = 0.16f),
                                 shape = RoundedCornerShape(4.dp)
                             ) {
                                 Text(
-                                    text = if (isMock) "MOCK" else "HEADERS",
+                                    text = badgeLabel,
                                     color = badgeColor,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
@@ -428,10 +431,15 @@ private fun RewriteRulesList(
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.height(4.dp))
-                        val detailLine = if (rule.actionType == "map_local") {
-                            "HTTP ${rule.mockStatus} · ${rule.mockContentType.ifBlank { "text/plain" }} · ${rule.mockBody.length} chars"
-                        } else {
-                            "+${rule.addReqHeaders.size} 请求头 · +${rule.addResHeaders.size} 响应头"
+                        val delaySuffix = if (rule.delayMs > 0) " · 延迟 ${rule.delayMs}ms" else ""
+                        val bodySuffix = if (rule.resBodyReplaceFrom.isNotBlank()) " · 替换响应体" else ""
+                        val detailLine = when (rule.actionType) {
+                            "map_local" ->
+                                "HTTP ${rule.mockStatus} · ${rule.mockContentType.ifBlank { "text/plain" }} · ${rule.mockBody.length} chars$delaySuffix"
+                            "map_remote" ->
+                                "→ ${rule.mapRemoteUrl.ifBlank { "(未设置目标)" }}$delaySuffix$bodySuffix"
+                            else ->
+                                "+${rule.addReqHeaders.size}/-${rule.removeReqHeaders.size} 请求头 · +${rule.addResHeaders.size}/-${rule.removeResHeaders.size} 响应头$bodySuffix$delaySuffix"
                         }
                         Text(
                             text = detailLine,
@@ -572,6 +580,12 @@ private fun CreateRewriteRuleDialog(
     var mockBody by remember { mutableStateOf("{\"mock\":true}") }
     var addReqHeadersText by remember { mutableStateOf("") }
     var addResHeadersText by remember { mutableStateOf("X-SkyNet-Mock: true") }
+    var removeReqHeadersText by remember { mutableStateOf("") }
+    var removeResHeadersText by remember { mutableStateOf("") }
+    var mapRemoteUrl by remember { mutableStateOf("") }
+    var resBodyReplaceFrom by remember { mutableStateOf("") }
+    var resBodyReplaceTo by remember { mutableStateOf("") }
+    var delayMsText by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -619,16 +633,26 @@ private fun CreateRewriteRuleDialog(
                 }
 
                 Text("动作类型", style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     FilterChip(
                         selected = actionType == "map_local",
                         onClick = { actionType = "map_local" },
-                        label = { Text("Map Local (本地 Mock)") }
+                        label = { Text("Map Local") }
+                    )
+                    FilterChip(
+                        selected = actionType == "map_remote",
+                        onClick = { actionType = "map_remote" },
+                        label = { Text("Map Remote") }
                     )
                     FilterChip(
                         selected = actionType == "rewrite_headers",
                         onClick = { actionType = "rewrite_headers" },
-                        label = { Text("Rewrite Headers") }
+                        label = { Text("Rewrite") }
                     )
                 }
 
@@ -666,6 +690,16 @@ private fun CreateRewriteRuleDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
                 } else {
+                    if (actionType == "map_remote") {
+                        OutlinedTextField(
+                            value = mapRemoteUrl,
+                            onValueChange = { mapRemoteUrl = it },
+                            label = { Text("目标地址 (Map Remote URL)") },
+                            placeholder = { Text("https://staging.example.com:8443") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     OutlinedTextField(
                         value = addReqHeadersText,
                         onValueChange = { addReqHeadersText = it },
@@ -673,6 +707,14 @@ private fun CreateRewriteRuleDialog(
                         placeholder = { Text("X-Debug: 1") },
                         minLines = 2,
                         maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = removeReqHeadersText,
+                        onValueChange = { removeReqHeadersText = it },
+                        label = { Text("删除请求头 (逗号或换行分隔，可选)") },
+                        placeholder = { Text("If-None-Match, If-Modified-Since") },
+                        singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
@@ -684,7 +726,42 @@ private fun CreateRewriteRuleDialog(
                         maxLines = 4,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    OutlinedTextField(
+                        value = removeResHeadersText,
+                        onValueChange = { removeResHeadersText = it },
+                        label = { Text("删除响应头 (逗号或换行分隔，可选)") },
+                        placeholder = { Text("Content-Security-Policy") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = resBodyReplaceFrom,
+                            onValueChange = { resBodyReplaceFrom = it },
+                            label = { Text("响应体查找") },
+                            placeholder = { Text("false") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = resBodyReplaceTo,
+                            onValueChange = { resBodyReplaceTo = it },
+                            label = { Text("替换为") },
+                            placeholder = { Text("true") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
+
+                OutlinedTextField(
+                    value = delayMsText,
+                    onValueChange = { delayMsText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("延迟注入 / 弱网模拟 (ms，可选)") },
+                    placeholder = { Text("0") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
         confirmButton = {
@@ -692,6 +769,8 @@ private fun CreateRewriteRuleDialog(
                 onClick = {
                     val reqHeaders = parseHeaderLines(addReqHeadersText)
                     val resHeaders = parseHeaderLines(addResHeadersText)
+                    val rmReq = removeReqHeadersText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+                    val rmRes = removeResHeadersText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
                     onConfirm(
                         CreateRewriteRuleRequest(
                             name = name.trim().ifBlank { urlPattern.trim() },
@@ -699,15 +778,21 @@ private fun CreateRewriteRuleDialog(
                             urlPattern = urlPattern.trim(),
                             method = method,
                             actionType = actionType,
-                            addReqHeaders = if (actionType == "rewrite_headers") reqHeaders else emptyList(),
+                            addReqHeaders = if (actionType != "map_local") reqHeaders else emptyList(),
                             addResHeaders = resHeaders,
+                            removeReqHeaders = if (actionType != "map_local") rmReq else emptyList(),
+                            removeResHeaders = rmRes,
                             mockStatus = mockStatus.toIntOrNull() ?: 200,
                             mockContentType = mockContentType.trim().ifBlank { "application/json" },
-                            mockBody = mockBody
+                            mockBody = mockBody,
+                            mapRemoteUrl = if (actionType == "map_remote") mapRemoteUrl.trim() else "",
+                            resBodyReplaceFrom = if (actionType != "map_local") resBodyReplaceFrom else "",
+                            resBodyReplaceTo = if (actionType != "map_local") resBodyReplaceTo else "",
+                            delayMs = delayMsText.toLongOrNull() ?: 0L
                         )
                     )
                 },
-                enabled = urlPattern.isNotBlank()
+                enabled = urlPattern.isNotBlank() && (actionType != "map_remote" || mapRemoteUrl.isNotBlank())
             ) {
                 Text("保存")
             }

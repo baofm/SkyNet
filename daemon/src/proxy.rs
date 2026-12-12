@@ -21,7 +21,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::breakpoint::DEFAULT_BREAKPOINT_TIMEOUT;
 use crate::config::host_matches_bypass;
 use crate::proc_uid;
-use crate::rules::apply_header_overrides;
+use crate::rules::{apply_header_overrides, apply_header_removals, resolve_map_remote};
 use crate::state::AppState;
 use crate::store::{
     decode_body_for_display, find_header, now_timestamp_ms, NewFlow, WsFrame, MAX_BODY_BYTES,
@@ -526,8 +526,16 @@ async fn forward_and_record(
 
     let mut rewritten = false;
     let mut matched_rule_name: Option<String> = None;
+    let mut upstream_scheme = scheme.to_string();
+    let mut upstream_host = host.clone();
+    let mut upstream_port = port;
+    let mut upstream_path_and_query = path_and_query.clone();
+    let mut upstream_fallback_addr = fallback_addr;
 
     if let Some(ref rule) = matched_rewrite {
+        if rule.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(rule.delay_ms.min(60_000))).await;
+        }
         if rule.action_type.eq_ignore_ascii_case("map_local") {
             let status = StatusCode::from_u16(rule.mock_status).unwrap_or(StatusCode::OK);
             let mut res_headers = Vec::new();
@@ -538,6 +546,7 @@ async fn forward_and_record(
                 ));
             }
             apply_header_overrides(&mut res_headers, &rule.add_res_headers);
+            apply_header_removals(&mut res_headers, &rule.remove_res_headers);
             let res_body = Bytes::from(rule.mock_body.clone());
             let duration_ms = started.elapsed().as_millis() as u64;
 
@@ -567,6 +576,26 @@ async fn forward_and_record(
 
             return build_http_response(status, &res_headers, res_body);
         } else {
+            if rule.action_type.eq_ignore_ascii_case("map_remote") {
+                if let Some((r_scheme, r_host, r_port, r_pq)) =
+                    resolve_map_remote(&rule.map_remote_url, &path_and_query)
+                {
+                    upstream_scheme = r_scheme;
+                    upstream_host = r_host.clone();
+                    upstream_port = r_port;
+                    upstream_path_and_query = r_pq;
+                    upstream_fallback_addr = None;
+                    let host_hdr = if (upstream_scheme == "http" && r_port == 80)
+                        || (upstream_scheme == "https" && r_port == 443)
+                    {
+                        r_host
+                    } else {
+                        format!("{r_host}:{r_port}")
+                    };
+                    apply_header_overrides(&mut req_headers, &[("host".to_string(), host_hdr)]);
+                }
+            }
+            apply_header_removals(&mut req_headers, &rule.remove_req_headers);
             apply_header_overrides(&mut req_headers, &rule.add_req_headers);
             rewritten = true;
             matched_rule_name = Some(rule.name.clone());
@@ -638,15 +667,19 @@ async fn forward_and_record(
             .breakpoints
             .matches_phase(method.as_str(), &full_url, "response")
             .is_some();
+    let has_res_body_replace = matched_rewrite
+        .as_ref()
+        .map(|r| !r.action_type.eq_ignore_ascii_case("map_local") && !r.res_body_replace_from.is_empty())
+        .unwrap_or(false);
 
     match send_upstream_streaming(
         Arc::clone(&state.upstream_tls),
-        scheme,
-        &host,
-        port,
-        fallback_addr,
+        &upstream_scheme,
+        &upstream_host,
+        upstream_port,
+        upstream_fallback_addr,
         method.clone(),
-        &path_and_query,
+        &upstream_path_and_query,
         &req_headers,
         req_body_bytes.clone(),
     )
@@ -655,12 +688,13 @@ async fn forward_and_record(
         Ok(mut up) => {
             if let Some(ref rule) = matched_rewrite {
                 if !rule.action_type.eq_ignore_ascii_case("map_local") {
+                    apply_header_removals(&mut up.headers, &rule.remove_res_headers);
                     apply_header_overrides(&mut up.headers, &rule.add_res_headers);
                 }
             }
 
-            // 3. Breakpoint (response phase) requires buffering full body before returning to client.
-            if has_response_breakpoint {
+            // 3. Breakpoint (response phase) or response body rewrite requires buffering full body.
+            if has_response_breakpoint || has_res_body_replace {
                 let mut res_body = match tokio::time::timeout(UPSTREAM_TIMEOUT, up.body.collect())
                     .await
                 {
@@ -678,65 +712,83 @@ async fn forward_and_record(
                         );
                     }
                 };
-                let ct = find_header(&up.headers, "content-type").unwrap_or_default();
-                let ce = find_header(&up.headers, "content-encoding");
-                let (orig_res_body_text, _) = decode_body_for_display(&res_body, ce, ct);
-                if let Some(res) = state
-                    .breakpoints
-                    .pause(
-                        "response",
-                        method.as_str(),
-                        &full_url,
-                        up.status.as_u16(),
-                        up.headers.clone(),
-                        orig_res_body_text.clone(),
-                        DEFAULT_BREAKPOINT_TIMEOUT,
-                    )
-                    .await
-                {
-                    if res.action.eq_ignore_ascii_case("abort") {
-                        let duration_ms = started.elapsed().as_millis() as u64;
-                        state.store.insert(NewFlow {
-                            uid,
-                            method: method.to_string(),
-                            scheme: scheme.to_string(),
-                            host,
-                            port,
-                            path: path_and_query,
-                            url: full_url,
-                            protocol: version_str,
-                            status: StatusCode::BAD_GATEWAY.as_u16(),
-                            remote_addr: up.remote_addr,
-                            req_headers,
-                            res_headers: up.headers,
-                            req_body: req_body_bytes.to_vec(),
-                            res_body: Vec::new(),
-                            req_size,
-                            res_size: 0,
-                            duration_ms,
-                            timestamp_ms,
-                            error: Some("Aborted by SkyNet breakpoint".to_string()),
-                            rewritten,
-                            matched_rule: matched_rule_name,
-                        });
-                        return error_response(
-                            StatusCode::BAD_GATEWAY,
-                            "Aborted by SkyNet breakpoint",
-                        );
-                    }
-                    if let Some(st) = res.status {
-                        if (100..600).contains(&st) {
-                            up.status = StatusCode::from_u16(st).unwrap_or(up.status);
-                        }
-                    }
-                    if let Some(new_headers) = res.headers {
-                        up.headers = new_headers;
-                    }
-                    if let Some(new_body) = res.body_text {
-                        if new_body != orig_res_body_text {
-                            res_body = Bytes::from(new_body.into_bytes());
+
+                if has_res_body_replace {
+                    if let Some(ref rule) = matched_rewrite {
+                        let ct = find_header(&up.headers, "content-type").unwrap_or_default();
+                        let ce = find_header(&up.headers, "content-encoding");
+                        let (decoded, is_binary) = decode_body_for_display(&res_body, ce, ct);
+                        if !is_binary && decoded.contains(&rule.res_body_replace_from) {
+                            let replaced = decoded
+                                .replace(&rule.res_body_replace_from, &rule.res_body_replace_to);
+                            res_body = Bytes::from(replaced.into_bytes());
                             up.headers
                                 .retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+                        }
+                    }
+                }
+
+                if has_response_breakpoint {
+                    let ct = find_header(&up.headers, "content-type").unwrap_or_default();
+                    let ce = find_header(&up.headers, "content-encoding");
+                    let (orig_res_body_text, _) = decode_body_for_display(&res_body, ce, ct);
+                    if let Some(res) = state
+                        .breakpoints
+                        .pause(
+                            "response",
+                            method.as_str(),
+                            &full_url,
+                            up.status.as_u16(),
+                            up.headers.clone(),
+                            orig_res_body_text.clone(),
+                            DEFAULT_BREAKPOINT_TIMEOUT,
+                        )
+                        .await
+                    {
+                        if res.action.eq_ignore_ascii_case("abort") {
+                            let duration_ms = started.elapsed().as_millis() as u64;
+                            state.store.insert(NewFlow {
+                                uid,
+                                method: method.to_string(),
+                                scheme: scheme.to_string(),
+                                host,
+                                port,
+                                path: path_and_query,
+                                url: full_url,
+                                protocol: version_str,
+                                status: StatusCode::BAD_GATEWAY.as_u16(),
+                                remote_addr: up.remote_addr,
+                                req_headers,
+                                res_headers: up.headers,
+                                req_body: req_body_bytes.to_vec(),
+                                res_body: Vec::new(),
+                                req_size,
+                                res_size: 0,
+                                duration_ms,
+                                timestamp_ms,
+                                error: Some("Aborted by SkyNet breakpoint".to_string()),
+                                rewritten,
+                                matched_rule: matched_rule_name,
+                            });
+                            return error_response(
+                                StatusCode::BAD_GATEWAY,
+                                "Aborted by SkyNet breakpoint",
+                            );
+                        }
+                        if let Some(st) = res.status {
+                            if (100..600).contains(&st) {
+                                up.status = StatusCode::from_u16(st).unwrap_or(up.status);
+                            }
+                        }
+                        if let Some(new_headers) = res.headers {
+                            up.headers = new_headers;
+                        }
+                        if let Some(new_body) = res.body_text {
+                            if new_body != orig_res_body_text {
+                                res_body = Bytes::from(new_body.into_bytes());
+                                up.headers
+                                    .retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+                            }
                         }
                     }
                 }
