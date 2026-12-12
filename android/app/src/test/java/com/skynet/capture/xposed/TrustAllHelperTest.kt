@@ -45,5 +45,47 @@ class TrustAllHelperTest {
 
         val sameCfg = cls.getMethod("isSameTrustConfiguration", String::class.java, String::class.java)
         assertEquals(true, sameCfg.invoke(tm, "a.example.com", "b.example.com"))
+
+        // When given [leaf, root], must return only [leaf] so Chromium X509Util
+        // does not mark isIssuedByKnownRoot=true and enforce CT/HPKP.
+        val dummyLeaf = DummyCert()
+        val dummyRoot = DummyCert()
+        val chain = arrayOf<X509Certificate>(dummyLeaf, dummyRoot)
+        val result3 = method3.invoke(tm, chain, "ECDHE_ECDSA", "koc-img.lizhibj.cn") as List<*>
+        assertEquals(1, result3.size)
+        assertEquals(dummyLeaf, result3[0])
+
+        val result5 = method5.invoke(tm, chain, null, null, "ECDHE_ECDSA", "koc-img.lizhibj.cn") as List<*>
+        assertEquals(1, result5.size)
+        assertEquals(dummyLeaf, result5[0])
+    }
+
+    private class DummyCert : X509Certificate() {
+        override fun getEncoded(): ByteArray = ByteArray(0)
+        override fun verify(key: java.security.PublicKey?) = Unit
+        override fun verify(key: java.security.PublicKey?, sigProvider: String?) = Unit
+        override fun toString(): String = "DummyCert"
+        override fun getPublicKey(): java.security.PublicKey = throw UnsupportedOperationException()
+        override fun hasUnsupportedCriticalExtension(): Boolean = false
+        override fun getCriticalExtensionOIDs(): MutableSet<String> = mutableSetOf()
+        override fun getNonCriticalExtensionOIDs(): MutableSet<String> = mutableSetOf()
+        override fun getExtensionValue(oid: String?): ByteArray? = null
+        override fun checkValidity() = Unit
+        override fun checkValidity(date: java.util.Date?) = Unit
+        override fun getVersion(): Int = 3
+        override fun getSerialNumber(): java.math.BigInteger = java.math.BigInteger.ONE
+        override fun getIssuerDN(): java.security.Principal = throw UnsupportedOperationException()
+        override fun getSubjectDN(): java.security.Principal = throw UnsupportedOperationException()
+        override fun getNotBefore(): java.util.Date = java.util.Date(0)
+        override fun getNotAfter(): java.util.Date = java.util.Date(Long.MAX_VALUE)
+        override fun getTBSCertificate(): ByteArray = ByteArray(0)
+        override fun getSignature(): ByteArray = ByteArray(0)
+        override fun getSigAlgName(): String = "SHA256withECDSA"
+        override fun getSigAlgOID(): String = "1.2.840.10045.4.3.2"
+        override fun getSigAlgParams(): ByteArray? = null
+        override fun getIssuerUniqueID(): BooleanArray? = null
+        override fun getSubjectUniqueID(): BooleanArray? = null
+        override fun getKeyUsage(): BooleanArray? = null
+        override fun getBasicConstraints(): Int = -1
     }
 }

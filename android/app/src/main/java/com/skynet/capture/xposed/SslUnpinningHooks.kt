@@ -81,18 +81,27 @@ object SslUnpinningHooks {
     }
 
     // 2. Android Conscrypt TrustManagerImpl (core system TLS verifier on Android 7-15+)
-    private fun extractCertList(args: Array<Any?>?): ArrayList<X509Certificate> {
-        val result = ArrayList<X509Certificate>()
+    private fun extractLeafCertList(args: Array<Any?>?): ArrayList<X509Certificate> {
+        // Return only the leaf certificate so Chromium / WebView X509Util does not find
+        // our system-installed root CA at the tail of the chain and mark isIssuedByKnownRoot=true
+        // (which triggers Certificate Transparency / HPKP enforcement against local MITM certs).
+        val result = ArrayList<X509Certificate>(1)
         val first = args?.firstOrNull()
         when (first) {
             is Array<*> -> {
                 for (item in first) {
-                    if (item is X509Certificate) result.add(item)
+                    if (item is X509Certificate) {
+                        result.add(item)
+                        break
+                    }
                 }
             }
             is Collection<*> -> {
                 for (item in first) {
-                    if (item is X509Certificate) result.add(item)
+                    if (item is X509Certificate) {
+                        result.add(item)
+                        break
+                    }
                 }
             }
         }
@@ -106,14 +115,14 @@ object SslUnpinningHooks {
         hooked = hookAllOnce(clazz, "checkTrustedRecursive", object : XC_MethodReplacement() {
             override fun replaceHookedMethod(param: MethodHookParam): Any {
                 if (verbose) log("$className.checkTrustedRecursive bypassed")
-                return extractCertList(param.args)
+                return extractLeafCertList(param.args)
             }
         }) || hooked
 
         hooked = hookAllOnce(clazz, "verifyChain", object : XC_MethodReplacement() {
             override fun replaceHookedMethod(param: MethodHookParam): Any? {
                 if (verbose) log("$className.verifyChain bypassed")
-                val list = extractCertList(param.args)
+                val list = extractLeafCertList(param.args)
                 return if (list.isNotEmpty()) list else (param.args.firstOrNull() ?: list)
             }
         }) || hooked
@@ -121,7 +130,7 @@ object SslUnpinningHooks {
         hooked = hookAllOnce(clazz, "checkTrusted", object : XC_MethodReplacement() {
             override fun replaceHookedMethod(param: MethodHookParam): Any {
                 if (verbose) log("$className.checkTrusted bypassed")
-                return extractCertList(param.args)
+                return extractLeafCertList(param.args)
             }
         }) || hooked
 
@@ -130,7 +139,7 @@ object SslUnpinningHooks {
                 if (verbose) log("$className.checkServerTrusted bypassed")
                 val method = param.method as? Method
                 return if (method != null && List::class.java.isAssignableFrom(method.returnType)) {
-                    extractCertList(param.args)
+                    extractLeafCertList(param.args)
                 } else {
                     null
                 }
@@ -168,7 +177,7 @@ object SslUnpinningHooks {
                 if (verbose) log("NetworkSecurityTrustManager.checkServerTrusted bypassed")
                 val method = param.method as? Method
                 return if (method != null && List::class.java.isAssignableFrom(method.returnType)) {
-                    extractCertList(param.args)
+                    extractLeafCertList(param.args)
                 } else {
                     null
                 }
@@ -188,7 +197,7 @@ object SslUnpinningHooks {
         return hookAllOnce(clazz, "checkServerTrusted", object : XC_MethodReplacement() {
             override fun replaceHookedMethod(param: MethodHookParam): Any {
                 if (verbose) log("X509TrustManagerExtensions.checkServerTrusted bypassed")
-                return extractCertList(param.args)
+                return extractLeafCertList(param.args)
             }
         })
     }

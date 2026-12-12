@@ -34,7 +34,6 @@ pub struct CaInfo {
 }
 
 struct CaMaterial {
-    ca_cert_der: Vec<u8>,
     ca_cert_rcgen: Certificate,
     ca_key_pair: KeyPair,
     info: CaInfo,
@@ -103,7 +102,7 @@ impl CaManager {
             return Ok(Arc::clone(cached.value()));
         }
 
-        let (leaf_der, leaf_key_der, ca_der) = {
+        let (leaf_der, leaf_key_der) = {
             let guard = self.material.read().unwrap();
             let mut params = CertificateParams::default();
             params.distinguished_name.push(DnType::CommonName, key.clone());
@@ -111,12 +110,11 @@ impl CaManager {
 
             let now = OffsetDateTime::now_utc();
             params.not_before = now - Duration::days(1);
-            params.not_after = now + Duration::days(365);
+            // Keep leaf validity within 180 days (under CA/B Forum's 200-day limit effective Mar 2026)
+            params.not_after = now + Duration::days(180);
             params.is_ca = IsCa::NoCa;
-            params.key_usages = vec![
-                KeyUsagePurpose::DigitalSignature,
-                KeyUsagePurpose::KeyEncipherment,
-            ];
+            // ECDSA P-256 leaf certs must only set DigitalSignature (RFC 5480 / Chromium KeyUsage check)
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
             params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
             if let Ok(ip) = key.parse::<IpAddr>() {
@@ -136,14 +134,11 @@ impl CaManager {
             (
                 leaf_cert.der().to_vec(),
                 leaf_key.serialize_der(),
-                guard.ca_cert_der.clone(),
             )
         };
 
-        let cert_chain = vec![
-            CertificateDer::from(leaf_der),
-            CertificateDer::from(ca_der),
-        ];
+        // Only send the leaf certificate (RFC 8446 §4.4.2: self-signed trust anchors should be omitted)
+        let cert_chain = vec![CertificateDer::from(leaf_der)];
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_der));
 
         let mut server_config = ServerConfig::builder()
@@ -183,7 +178,6 @@ impl CaManager {
 
         let info = build_ca_info(cert_path, &cert_der)?;
         Ok(CaMaterial {
-            ca_cert_der: cert_der,
             ca_cert_rcgen,
             ca_key_pair,
             info,
@@ -233,7 +227,6 @@ impl CaManager {
 
         let info = build_ca_info(cert_path, &cert_der)?;
         Ok(CaMaterial {
-            ca_cert_der: cert_der,
             ca_cert_rcgen,
             ca_key_pair,
             info,

@@ -37,12 +37,17 @@ object TrustAllHelper {
         override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) = Unit
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 
+        private fun leafOnlyChain(chain: Array<X509Certificate>?): List<X509Certificate> {
+            val leaf = chain?.firstOrNull() ?: return emptyList()
+            return listOf(leaf)
+        }
+
         @Suppress("unused")
         fun checkServerTrusted(
             chain: Array<X509Certificate>?,
             authType: String?,
             host: String?
-        ): List<X509Certificate> = chain?.filterNotNull() ?: emptyList()
+        ): List<X509Certificate> = leafOnlyChain(chain)
 
         @Suppress("unused")
         fun checkServerTrusted(
@@ -51,7 +56,7 @@ object TrustAllHelper {
             tlsSctData: ByteArray?,
             authType: String?,
             host: String?
-        ): List<X509Certificate> = chain?.filterNotNull() ?: emptyList()
+        ): List<X509Certificate> = leafOnlyChain(chain)
 
         @Suppress("unused")
         fun isSameTrustConfiguration(hostname1: String?, hostname2: String?): Boolean = true
