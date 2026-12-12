@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.BitmapFactory
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -228,7 +229,13 @@ fun FlowDetailScreen(
             }
 
             when (safeTab) {
-                0 -> OverviewTab(flow = flow, appInfoCache = appInfoCache)
+                0 -> OverviewTab(
+                    flow = flow,
+                    appInfoCache = appInfoCache,
+                    onCopyUrl = {
+                        copyTextSafely(context, "URL", flow.url, "已复制 URL", onCopiedToast)
+                    }
+                )
                 1 -> key(flow.id, "req") {
                     MessageTab(
                         headers = flow.reqHeaders,
@@ -298,47 +305,230 @@ private fun copyTextSafely(
 @Composable
 private fun OverviewTab(
     flow: FlowDetail,
-    appInfoCache: AppInfoCache
+    appInfoCache: AppInfoCache,
+    onCopyUrl: () -> Unit
 ) {
     val appInfo = remember(flow.uid) { appInfoCache.getAppInfoForUid(flow.uid) }
+    val statusColor = when {
+        flow.error != null || flow.status == 0 -> MaterialTheme.colorScheme.error
+        flow.status in 200..299 -> MaterialTheme.colorScheme.tertiary
+        flow.status in 300..399 -> MaterialTheme.colorScheme.primary
+        flow.status in 400..499 -> Color(0xFFD97706)
+        else -> MaterialTheme.colorScheme.error
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(14.dp),
+            .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // 1. Hero Summary Card
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    MethodPill(method = flow.method)
+                    Surface(
+                        color = statusColor.copy(alpha = 0.15f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = if (flow.status > 0) "${flow.status}" else "ERR",
+                            color = statusColor,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = flow.protocol.ifBlank { "HTTP/1.1" },
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    Text(
+                        text = BodyFormatter.formatTimestamp(flow.timestampMs),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                // 3-Column Metric Tiles
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OverviewMetricTile(
+                        label = "耗时",
+                        value = "${flow.durationMs} ms",
+                        modifier = Modifier.weight(1f)
+                    )
+                    OverviewMetricTile(
+                        label = "请求大小",
+                        value = BodyFormatter.formatBytes(flow.reqSize),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OverviewMetricTile(
+                        label = "响应大小",
+                        value = BodyFormatter.formatBytes(flow.resSize),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Copyable Full URL Box
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = flow.url,
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        IconButton(onClick = onCopyUrl, modifier = Modifier.size(32.dp)) {
+                            Icon(
+                                imageVector = SkyNetIcons.ContentCopy,
+                                contentDescription = "复制 URL",
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Rewritten / Error Highlight Cards
+        if (!flow.error.isNullOrBlank()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
+            ) {
+                SelectionContainer {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "错误信息",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Text(
+                            text = flow.error,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+        }
+
+        if (flow.rewritten || !flow.matchedRule.isNullOrBlank()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF7C3AED).copy(alpha = 0.10f)),
+                border = BorderStroke(1.dp, Color(0xFF7C3AED).copy(alpha = 0.35f))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "已命中重写 / Mock 规则",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF7C3AED)
+                    )
+                    Text(
+                        text = flow.matchedRule?.ifBlank { "已应用重写规则" } ?: "已应用重写规则",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        }
+
+        // 3. Connection & App Attribution Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
         ) {
             SelectionContainer {
                 Column(
                     modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    KeyValueRow("URL", flow.url)
-                    KeyValueRow("Method", flow.method)
-                    KeyValueRow("Status", if (flow.status > 0) "${flow.status} (${flow.protocol})" else "ERR")
-                    KeyValueRow("App / UID", "${appInfo.appName} (${appInfo.packageName}, UID=${flow.uid})")
-                    KeyValueRow("Remote Addr", flow.remoteAddr.ifBlank { "-" })
+                    Text(
+                        text = "连接与应用归属",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    KeyValueRow("来源应用", "${appInfo.appName} (${appInfo.packageName}, UID=${flow.uid})")
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    KeyValueRow("远端地址", flow.remoteAddr.ifBlank { "-" })
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     KeyValueRow("Content-Type", flow.contentType.ifBlank { "-" })
-                    KeyValueRow("Request Size", BodyFormatter.formatBytes(flow.reqSize))
-                    KeyValueRow("Response Size", BodyFormatter.formatBytes(flow.resSize))
-                    KeyValueRow("Duration", "${flow.durationMs} ms")
-                    KeyValueRow("Timestamp", BodyFormatter.formatTimestamp(flow.timestampMs))
-                    if (flow.rewritten || !flow.matchedRule.isNullOrBlank()) {
-                        KeyValueRow(
-                            "Rewritten / Matched Rule",
-                            flow.matchedRule?.ifBlank { "已命中重写规则" } ?: "已命中重写规则"
-                        )
-                    }
-                    if (!flow.error.isNullOrBlank()) {
-                        KeyValueRow("Error", flow.error, isError = true)
-                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun OverviewMetricTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(10.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

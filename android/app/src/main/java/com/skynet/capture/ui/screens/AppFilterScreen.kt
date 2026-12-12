@@ -1,8 +1,14 @@
 package com.skynet.capture.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,12 +68,19 @@ fun AppFilterScreen(
     onToggleUid: (Int) -> Unit,
     onClearSelected: () -> Unit
 ) {
-    val filteredApps = remember(state.installedApps, state.appSearchQuery, state.selectedUids) {
+    var onlySelected by remember { mutableStateOf(false) }
+
+    val filteredApps = remember(state.installedApps, state.appSearchQuery, state.selectedUids, onlySelected) {
         val q = state.appSearchQuery.trim().lowercase()
-        val list = if (q.isEmpty()) {
-            state.installedApps
+        val base = if (onlySelected) {
+            state.installedApps.filter { it.uid in state.selectedUids }
         } else {
-            state.installedApps.filter {
+            state.installedApps
+        }
+        val list = if (q.isEmpty()) {
+            base
+        } else {
+            base.filter {
                 it.appName.lowercase().contains(q) ||
                     it.packageName.lowercase().contains(q) ||
                     it.uid.toString().contains(q)
@@ -78,6 +91,12 @@ fun AppFilterScreen(
             compareByDescending<AppDisplayInfo> { it.uid in state.selectedUids }
                 .thenBy { it.appName.lowercase() }
         )
+    }
+
+    val modeHint = when (state.captureMode) {
+        "whitelist" -> "白名单模式：仅捕获下方已勾选应用的流量（推荐，干扰最少）"
+        "blacklist" -> "黑名单模式：捕获除下方已勾选应用外的全部流量"
+        else -> "全局模式：捕获设备全部应用流量（无需勾选单个应用）"
     }
 
     Scaffold(
@@ -109,10 +128,11 @@ fun AppFilterScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Mode selector
+            // Mode selector + quick filters
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -128,12 +148,34 @@ fun AppFilterScreen(
                         label = { Text(label) }
                     )
                 }
-                Spacer(modifier = Modifier.weight(1f))
-                Text("系统应用", style = MaterialTheme.typography.labelMedium)
-                Spacer(modifier = Modifier.width(4.dp))
-                Switch(
-                    checked = state.showSystemApps,
-                    onCheckedChange = onShowSystemAppsChange
+                if (state.captureMode != "all") {
+                    FilterChip(
+                        selected = onlySelected,
+                        onClick = { onlySelected = !onlySelected },
+                        label = { Text("仅已选 (${state.selectedUids.size})") }
+                    )
+                }
+                FilterChip(
+                    selected = state.showSystemApps,
+                    onClick = { onShowSystemAppsChange(!state.showSystemApps) },
+                    label = { Text("含系统应用") }
+                )
+            }
+
+            // Mode explanation hint
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Text(
+                    text = modeHint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                 )
             }
 
@@ -200,11 +242,18 @@ private fun AppRowItem(
         }
     }
 
+    val rowBg = if (checked && enabled) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+    } else {
+        MaterialTheme.colorScheme.background
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .background(rowBg)
             .clickable(enabled = enabled, onClick = onToggle)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         val currentIcon = icon
