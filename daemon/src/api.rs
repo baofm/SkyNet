@@ -277,8 +277,17 @@ async fn clear_flows(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
     Json(json!({ "ok": true, "cleared": cleared }))
 }
 
-async fn export_har(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    Json(state.store.export_har())
+#[derive(Debug, Deserialize, Default)]
+struct ExportHarQuery {
+    #[serde(default)]
+    redact: bool,
+}
+
+async fn export_har(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ExportHarQuery>,
+) -> Json<serde_json::Value> {
+    Json(state.store.export_har_with_options(q.redact))
 }
 
 async fn ca_info(State(state): State<Arc<AppState>>) -> Json<crate::ca::CaInfo> {

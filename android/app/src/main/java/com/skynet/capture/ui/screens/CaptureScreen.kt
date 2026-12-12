@@ -42,6 +42,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
@@ -115,7 +117,7 @@ fun CaptureScreen(
     onSavePreset: (String) -> Unit,
     onDeletePreset: (String) -> Unit,
     onClearFlows: () -> Unit,
-    onExportHar: () -> Unit,
+    onExportHar: (redact: Boolean) -> Unit,
     onRefresh: () -> Unit,
     onFlowClick: (Long) -> Unit,
     onToggleFloatingWindow: () -> Unit,
@@ -126,6 +128,7 @@ fun CaptureScreen(
     val filter = state.filterState
     var showAdvancedSheet by remember { mutableStateOf(false) }
     var showSyntaxHelp by remember { mutableStateOf(false) }
+    var showExportMenu by remember { mutableStateOf(false) }
     var longPressedFlow by remember { mutableStateOf<FlowSummary?>(null) }
 
     Scaffold(
@@ -168,8 +171,32 @@ fun CaptureScreen(
                     IconButton(onClick = onClearFlows, enabled = state.isDaemonOnline) {
                         Icon(SkyNetIcons.DeleteSweep, contentDescription = "清空记录")
                     }
-                    IconButton(onClick = onExportHar, enabled = state.isDaemonOnline && state.rawFlows.isNotEmpty()) {
-                        Icon(SkyNetIcons.Download, contentDescription = "导出 HAR")
+                    Box {
+                        IconButton(
+                            onClick = { showExportMenu = true },
+                            enabled = state.isDaemonOnline && state.rawFlows.isNotEmpty()
+                        ) {
+                            Icon(SkyNetIcons.Download, contentDescription = "导出 HAR")
+                        }
+                        DropdownMenu(
+                            expanded = showExportMenu,
+                            onDismissRequest = { showExportMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("导出 HAR 1.2（完整）") },
+                                onClick = {
+                                    showExportMenu = false
+                                    onExportHar(false)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("隐私脱敏导出 HAR（遮罩 Token/Cookie）") },
+                                onClick = {
+                                    showExportMenu = false
+                                    onExportHar(true)
+                                }
+                            )
+                        }
                     }
                 }
             )

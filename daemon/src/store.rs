@@ -397,8 +397,16 @@ impl FlowStore {
 
     /// Export all stored flows as a standard HAR 1.2 JSON object.
     pub fn export_har(&self) -> Value {
+        self.export_har_with_options(false)
+    }
+
+    /// Export all stored flows as HAR 1.2, optionally redacting sensitive headers & query params.
+    pub fn export_har_with_options(&self, redact: bool) -> Value {
         let guard = self.flows.read().unwrap();
-        let entries: Vec<Value> = guard.iter().map(flow_to_har_entry).collect();
+        let entries: Vec<Value> = guard
+            .iter()
+            .map(|f| flow_to_har_entry(f, redact))
+            .collect();
 
         json!({
             "log": {
@@ -413,27 +421,105 @@ impl FlowStore {
     }
 }
 
-fn flow_to_har_entry(f: &FlowDetail) -> Value {
+fn is_sensitive_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+            | "x-session-token"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("api-key")
+}
+
+fn is_sensitive_query_key(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "auth"
+            | "session"
+            | "sessionid"
+            | "sig"
+            | "signature"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+}
+
+fn redact_url_query(url: &str) -> String {
+    let Some((base, qs)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let redacted_qs = qs
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, _)) if is_sensitive_query_key(k) => format!("{k}=[REDACTED]"),
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{base}?{redacted_qs}")
+}
+
+fn flow_to_har_entry(f: &FlowDetail, redact: bool) -> Value {
     let started = format_timestamp_ms(f.timestamp_ms);
     let req_headers_har: Vec<Value> = f
         .req_headers
         .iter()
-        .map(|(k, v)| json!({ "name": k, "value": v }))
+        .map(|(k, v)| {
+            let val = if redact && is_sensitive_header(k) {
+                "[REDACTED]"
+            } else {
+                v.as_str()
+            };
+            json!({ "name": k, "value": val })
+        })
         .collect();
     let res_headers_har: Vec<Value> = f
         .res_headers
         .iter()
-        .map(|(k, v)| json!({ "name": k, "value": v }))
+        .map(|(k, v)| {
+            let val = if redact && is_sensitive_header(k) {
+                "[REDACTED]"
+            } else {
+                v.as_str()
+            };
+            json!({ "name": k, "value": val })
+        })
         .collect();
 
-    let query_string = parse_query_params(&f.path);
+    let query_string = parse_query_params(&f.path, redact);
+    let export_url = if redact {
+        redact_url_query(&f.url)
+    } else {
+        f.url.clone()
+    };
     let req_mime = find_header(&f.req_headers, "content-type")
         .unwrap_or("application/octet-stream")
         .to_string();
 
     let mut request_obj = json!({
         "method": f.method,
-        "url": f.url,
+        "url": export_url,
         "httpVersion": f.protocol,
         "cookies": [],
         "headers": req_headers_har,
@@ -494,14 +580,21 @@ fn flow_to_har_entry(f: &FlowDetail) -> Value {
     })
 }
 
-fn parse_query_params(path: &str) -> Vec<Value> {
+fn parse_query_params(path: &str, redact: bool) -> Vec<Value> {
     let Some((_, qs)) = path.split_once('?') else {
         return Vec::new();
     };
     qs.split('&')
         .filter(|p| !p.is_empty())
         .map(|pair| match pair.split_once('=') {
-            Some((k, v)) => json!({ "name": k, "value": v }),
+            Some((k, v)) => {
+                let val = if redact && is_sensitive_query_key(k) {
+                    "[REDACTED]"
+                } else {
+                    v
+                };
+                json!({ "name": k, "value": val })
+            }
             None => json!({ "name": pair, "value": "" }),
         })
         .collect()
@@ -965,5 +1058,49 @@ mod tests {
         let (text, is_binary) = decode_body_for_display(&frame, Some("zstd"), "application/json");
         assert!(!is_binary);
         assert_eq!(text, r#"{"zstd":true}"#);
+    }
+
+    #[test]
+    fn test_export_har_redacts_sensitive_fields() {
+        let store = FlowStore::new(10);
+        store.insert(NewFlow {
+            uid: Some(10001),
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "api.example.com".into(),
+            port: 443,
+            path: "/v1/me?token=secret123&page=1".into(),
+            url: "https://api.example.com/v1/me?token=secret123&page=1".into(),
+            protocol: "HTTP/1.1".into(),
+            status: 200,
+            remote_addr: "1.2.3.4:443".into(),
+            req_headers: vec![
+                ("Authorization".into(), "Bearer supersecret".into()),
+                ("Cookie".into(), "sid=abc".into()),
+                ("User-Agent".into(), "SkyNetTest".into()),
+            ],
+            res_headers: vec![("Set-Cookie".into(), "sid=xyz; HttpOnly".into())],
+            req_body: vec![],
+            res_body: b"{}".to_vec(),
+            req_size: 0,
+            res_size: 2,
+            duration_ms: 5,
+            timestamp_ms: 1733754800000,
+            error: None,
+            rewritten: false,
+            matched_rule: None,
+        });
+
+        let har = store.export_har_with_options(true);
+        let entry = &har["log"]["entries"][0];
+        assert_eq!(
+            entry["request"]["url"],
+            "https://api.example.com/v1/me?token=[REDACTED]&page=1"
+        );
+        let req_hdrs = entry["request"]["headers"].as_array().unwrap();
+        assert_eq!(req_hdrs[0]["value"], "[REDACTED]");
+        assert_eq!(req_hdrs[1]["value"], "[REDACTED]");
+        assert_eq!(req_hdrs[2]["value"], "SkyNetTest");
+        assert_eq!(entry["response"]["headers"][0]["value"], "[REDACTED]");
     }
 }

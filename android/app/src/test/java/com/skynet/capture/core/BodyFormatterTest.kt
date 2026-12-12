@@ -52,4 +52,43 @@ class BodyFormatterTest {
         }
         assertTrue(cursor.offset < raw.length)
     }
+
+    @Test
+    fun parsesQueryParamsCookiesAndExportsSnippets() {
+        val params = BodyFormatter.parseQueryParams("/v1/search?q=hello+world&page=2&empty")
+        assertEquals(listOf("q" to "hello world", "page" to "2", "empty" to ""), params)
+
+        val reqCookies = BodyFormatter.parseCookies(
+            listOf(listOf("Cookie", "sid=abc123; theme=dark")),
+            isResponse = false
+        )
+        assertEquals(listOf("sid" to "abc123", "theme" to "dark"), reqCookies)
+
+        val resCookies = BodyFormatter.parseCookies(
+            listOf(listOf("Set-Cookie", "sid=xyz; Path=/; HttpOnly")),
+            isResponse = true
+        )
+        assertEquals(1, resCookies.size)
+        assertEquals("sid", resCookies[0].first)
+        assertTrue(resCookies[0].second.contains("xyz"))
+
+        val flow = com.skynet.capture.data.model.FlowDetail(
+            id = 1,
+            method = "POST",
+            url = "https://api.example.com/v1/items",
+            reqHeaders = listOf(listOf("Authorization", "Bearer tok"), listOf("Content-Type", "application/json")),
+            reqBodyText = """{"a":1}""",
+            reqIsBinary = false
+        )
+        val py = BodyFormatter.buildPythonRequestsSnippet(flow)
+        assertTrue(py.contains("import requests"))
+        assertTrue(py.contains("Bearer tok"))
+
+        val okhttp = BodyFormatter.buildOkHttpKotlinSnippet(flow)
+        assertTrue(okhttp.contains("OkHttpClient()"))
+        assertTrue(okhttp.contains(".addHeader(\"Authorization\", \"Bearer tok\")"))
+
+        val httpie = BodyFormatter.buildHttpieCommand(flow)
+        assertTrue(httpie.contains("http POST 'https://api.example.com/v1/items'"))
+    }
 }

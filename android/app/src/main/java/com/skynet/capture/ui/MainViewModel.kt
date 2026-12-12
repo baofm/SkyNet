@@ -695,14 +695,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun exportHar(onShareUriReady: (Intent) -> Unit) {
+    fun exportHar(redact: Boolean = false, onShareUriReady: (Intent) -> Unit) {
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
-            val res = apiClient.exportHar()
+            val res = apiClient.exportHar(redact = redact)
             _uiState.update { it.copy(isBusy = false) }
             res.onSuccess { harJson ->
                 val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val fileName = "skynet_$timestamp.har"
+                val tag = if (redact) "_redacted" else ""
+                val fileName = "skynet_${timestamp}${tag}.har"
                 val saved = saveHarToDownloadsAndCache(fileName, harJson)
                 if (saved != null) {
                     showMessage("HAR 已保存: $fileName")

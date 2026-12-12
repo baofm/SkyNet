@@ -3,6 +3,8 @@ package com.skynet.capture.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +36,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -64,6 +68,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -102,6 +109,7 @@ fun FlowDetailScreen(
     val scope = rememberCoroutineScope()
     var selectedTab by remember(flow.id) { mutableIntStateOf(0) }
     var showReplayDialog by remember(flow.id) { mutableStateOf(false) }
+    var showCopyMenu by remember(flow.id) { mutableStateOf(false) }
 
     val hasWebSocket = flow.wsFrames.isNotEmpty() ||
         flow.protocol.equals("WS", ignoreCase = true) ||
@@ -139,23 +147,63 @@ fun FlowDetailScreen(
                     }
                 },
                 actions = {
-                    IconButton(
-                        onClick = {
-                            scope.launch {
-                                val curl = withContext(Dispatchers.Default) {
-                                    BodyFormatter.buildCurlCommand(flow)
-                                }
-                                copyTextSafely(
-                                    context = context,
-                                    label = "cURL",
-                                    text = curl,
-                                    successMessage = "已复制 cURL 命令",
-                                    onToast = onCopiedToast
-                                )
-                            }
+                    Box {
+                        IconButton(onClick = { showCopyMenu = true }) {
+                            Icon(SkyNetIcons.ContentCopy, contentDescription = "复制代码片段")
                         }
-                    ) {
-                        Icon(SkyNetIcons.ContentCopy, contentDescription = "复制 cURL")
+                        DropdownMenu(
+                            expanded = showCopyMenu,
+                            onDismissRequest = { showCopyMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("复制 cURL") },
+                                onClick = {
+                                    showCopyMenu = false
+                                    scope.launch {
+                                        val snippet = withContext(Dispatchers.Default) {
+                                            BodyFormatter.buildCurlCommand(flow)
+                                        }
+                                        copyTextSafely(context, "cURL", snippet, "已复制 cURL 命令", onCopiedToast)
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("复制 Python (requests)") },
+                                onClick = {
+                                    showCopyMenu = false
+                                    scope.launch {
+                                        val snippet = withContext(Dispatchers.Default) {
+                                            BodyFormatter.buildPythonRequestsSnippet(flow)
+                                        }
+                                        copyTextSafely(context, "Python", snippet, "已复制 Python 代码", onCopiedToast)
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("复制 OkHttp (Kotlin)") },
+                                onClick = {
+                                    showCopyMenu = false
+                                    scope.launch {
+                                        val snippet = withContext(Dispatchers.Default) {
+                                            BodyFormatter.buildOkHttpKotlinSnippet(flow)
+                                        }
+                                        copyTextSafely(context, "OkHttp", snippet, "已复制 OkHttp 代码", onCopiedToast)
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("复制 HTTPie") },
+                                onClick = {
+                                    showCopyMenu = false
+                                    scope.launch {
+                                        val snippet = withContext(Dispatchers.Default) {
+                                            BodyFormatter.buildHttpieCommand(flow)
+                                        }
+                                        copyTextSafely(context, "HTTPie", snippet, "已复制 HTTPie 命令", onCopiedToast)
+                                    }
+                                }
+                            )
+                        }
                     }
                     IconButton(onClick = { showReplayDialog = true }) {
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "重放请求")
@@ -391,11 +439,58 @@ private fun MessageTab(
         lineHeight = 18.sp
     )
 
+    val queryParams = remember(path, response) {
+        if (!response) BodyFormatter.parseQueryParams(path) else emptyList()
+    }
+    val cookies = remember(headers, response) {
+        BodyFormatter.parseCookies(headers, isResponse = response)
+    }
+    val contentTypeHeader = remember(headers) {
+        headers.firstOrNull { it.getOrNull(0)?.equals("content-type", ignoreCase = true) == true }
+            ?.getOrNull(1).orEmpty().lowercase()
+    }
+    val isImageContent = contentTypeHeader.startsWith("image/") && bodyBase64.isNotEmpty()
+    val decodedImage by produceState<Pair<ImageBitmap, Pair<Int, Int>>?>(null, isImageContent, bodyBase64) {
+        if (!isImageContent) {
+            value = null
+            return@produceState
+        }
+        value = withContext(Dispatchers.Default) {
+            runCatching {
+                val raw = BodyFormatter.decodeBase64Safe(bodyBase64)
+                val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return@runCatching null
+                bmp.asImageBitmap() to (bmp.width to bmp.height)
+            }.getOrNull()
+        }
+    }
+
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(12.dp)
     ) {
+        if (queryParams.isNotEmpty()) {
+            item(key = "query_params_section") {
+                StructuredKeyValueCard(
+                    title = "Query Params (${queryParams.size})",
+                    entries = queryParams,
+                    containerColor = surfaceVariantColor
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+        }
+
+        if (cookies.isNotEmpty()) {
+            item(key = "cookies_section") {
+                StructuredKeyValueCard(
+                    title = if (response) "Set-Cookie (${cookies.size})" else "Cookies (${cookies.size})",
+                    entries = cookies,
+                    containerColor = surfaceVariantColor
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+        }
+
         item(key = "headers_title") {
             Text(
                 text = "Headers (${headers.size})",
@@ -543,6 +638,38 @@ private fun MessageTab(
                             selected = viewMode == mode,
                             onClick = { selectedMode = mode },
                             label = { Text(mode.label) }
+                        )
+                    }
+                }
+            }
+        }
+
+        if (isImageContent && decodedImage != null) {
+            val (imgBitmap, dims) = decodedImage!!
+            item(key = "image_preview") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                    colors = CardDefaults.cardColors(containerColor = surfaceVariantColor)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "图片预览 (${dims.first} × ${dims.second})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Image(
+                            bitmap = imgBitmap,
+                            contentDescription = "Response Image Preview",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 80.dp, max = 320.dp)
                         )
                     }
                 }
@@ -955,4 +1082,51 @@ private fun ReplayEditDialog(
             }
         }
     )
+}
+
+@Composable
+private fun StructuredKeyValueCard(
+    title: String,
+    entries: List<Pair<String, String>>,
+    containerColor: Color
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(bottom = 6.dp)
+        )
+        Surface(
+            color = containerColor,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            SelectionContainer {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    entries.forEach { (k, v) ->
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "$k = ",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace
+                                ),
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            Text(
+                                text = v,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

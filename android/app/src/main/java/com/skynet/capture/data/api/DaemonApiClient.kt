@@ -115,10 +115,11 @@ class DaemonApiClient(
         }
     }
 
-    suspend fun exportHar(): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun exportHar(redact: Boolean = false): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
+            val suffix = if (redact) "?redact=true" else ""
             val req = Request.Builder()
-                .url("$baseUrl/api/flows/export/har")
+                .url("$baseUrl/api/flows/export/har$suffix")
                 .get()
                 .build()
             client.newCall(req).execute().use { response ->

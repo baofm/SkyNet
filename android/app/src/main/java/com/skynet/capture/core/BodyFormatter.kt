@@ -524,6 +524,135 @@ object BodyFormatter {
         return sb.toString()
     }
 
+    fun buildPythonRequestsSnippet(flow: FlowDetail): String {
+        val sb = StringBuilder()
+        sb.append("import requests\n\n")
+        sb.append("url = \"${escapeDoubleQuotes(flow.url)}\"\n")
+        val filteredHeaders = flow.reqHeaders.filter { pair ->
+            val k = pair.getOrNull(0).orEmpty()
+            k.isNotEmpty() && !k.equals("host", true) && !k.equals("content-length", true)
+        }
+        if (filteredHeaders.isNotEmpty()) {
+            sb.append("headers = {\n")
+            for (pair in filteredHeaders) {
+                val k = escapeDoubleQuotes(pair.getOrNull(0).orEmpty())
+                val v = escapeDoubleQuotes(pair.getOrNull(1).orEmpty())
+                sb.append("    \"$k\": \"$v\",\n")
+            }
+            sb.append("}\n")
+        }
+        val hasBody = flow.reqBodyText.isNotEmpty() && !flow.reqIsBinary
+        if (hasBody) {
+            sb.append("data = \"\"\"${flow.reqBodyText.replace("\"\"\"", "\\\"\\\"\\\"")}\"\"\"\n")
+        }
+        sb.append("resp = requests.request(\"${flow.method}\", url")
+        if (filteredHeaders.isNotEmpty()) sb.append(", headers=headers")
+        if (hasBody) sb.append(", data=data.encode(\"utf-8\")")
+        sb.append(")\nprint(resp.status_code, resp.text)\n")
+        return sb.toString()
+    }
+
+    fun buildOkHttpKotlinSnippet(flow: FlowDetail): String {
+        val sb = StringBuilder()
+        sb.append("val client = OkHttpClient()\n")
+        val hasBody = flow.reqBodyText.isNotEmpty() && !flow.reqIsBinary
+        if (hasBody) {
+            val ct = flow.reqHeaders.firstOrNull { it.getOrNull(0)?.equals("content-type", true) == true }
+                ?.getOrNull(1) ?: "application/json; charset=utf-8"
+            sb.append("val mediaType = \"${escapeDoubleQuotes(ct)}\".toMediaTypeOrNull()\n")
+            sb.append("val body = \"${escapeDoubleQuotes(flow.reqBodyText)}\".toRequestBody(mediaType)\n")
+        }
+        sb.append("val request = Request.Builder()\n")
+        sb.append("    .url(\"${escapeDoubleQuotes(flow.url)}\")\n")
+        for (pair in flow.reqHeaders) {
+            val k = pair.getOrNull(0) ?: continue
+            val v = pair.getOrNull(1) ?: ""
+            if (k.equals("host", true) || k.equals("content-length", true)) continue
+            sb.append("    .addHeader(\"${escapeDoubleQuotes(k)}\", \"${escapeDoubleQuotes(v)}\")\n")
+        }
+        if (hasBody) {
+            sb.append("    .method(\"${flow.method}\", body)\n")
+        } else if (flow.method.equals("GET", true)) {
+            sb.append("    .get()\n")
+        } else {
+            sb.append("    .method(\"${flow.method}\", null)\n")
+        }
+        sb.append("    .build()\n")
+        sb.append("val response = client.newCall(request).execute()\n")
+        return sb.toString()
+    }
+
+    fun buildHttpieCommand(flow: FlowDetail): String {
+        val sb = StringBuilder()
+        sb.append("http ${flow.method} '${shellEscape(flow.url)}'")
+        for (pair in flow.reqHeaders) {
+            val k = pair.getOrNull(0) ?: continue
+            val v = pair.getOrNull(1) ?: ""
+            if (k.equals("host", true) || k.equals("content-length", true)) continue
+            sb.append(" \\\n  '${shellEscape("$k:$v")}'")
+        }
+        if (flow.reqBodyText.isNotEmpty() && !flow.reqIsBinary) {
+            return "printf '%s' '${shellEscape(flow.reqBodyText)}' | $sb"
+        }
+        return sb.toString()
+    }
+
+    fun parseQueryParams(path: String): List<Pair<String, String>> {
+        val idx = path.indexOf('?')
+        if (idx < 0 || idx == path.lastIndex) return emptyList()
+        val qs = path.substring(idx + 1).substringBefore('#')
+        if (qs.isBlank()) return emptyList()
+        return qs.split('&').filter { it.isNotEmpty() }.map { pair ->
+            val eq = pair.indexOf('=')
+            val rawK = if (eq >= 0) pair.substring(0, eq) else pair
+            val rawV = if (eq >= 0) pair.substring(eq + 1) else ""
+            decodeUrlComponent(rawK) to decodeUrlComponent(rawV)
+        }
+    }
+
+    fun parseCookies(headers: List<List<String>>, isResponse: Boolean): List<Pair<String, String>> {
+        val result = mutableListOf<Pair<String, String>>()
+        if (isResponse) {
+            for (pair in headers) {
+                if (pair.getOrNull(0)?.equals("set-cookie", ignoreCase = true) == true) {
+                    val value = pair.getOrNull(1).orEmpty().trim()
+                    val firstPart = value.substringBefore(';').trim()
+                    val eq = firstPart.indexOf('=')
+                    if (eq > 0) {
+                        val attrs = value.substringAfter(';', "").trim()
+                        val displayVal = if (attrs.isNotEmpty()) "${firstPart.substring(eq + 1)}  ($attrs)" else firstPart.substring(eq + 1)
+                        result += firstPart.substring(0, eq).trim() to displayVal
+                    }
+                }
+            }
+        } else {
+            for (pair in headers) {
+                if (pair.getOrNull(0)?.equals("cookie", ignoreCase = true) == true) {
+                    val raw = pair.getOrNull(1).orEmpty()
+                    for (part in raw.split(';')) {
+                        val trimmed = part.trim()
+                        val eq = trimmed.indexOf('=')
+                        if (eq > 0) {
+                            result += trimmed.substring(0, eq).trim() to trimmed.substring(eq + 1).trim()
+                        }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private fun decodeUrlComponent(s: String): String {
+        return try {
+            java.net.URLDecoder.decode(s, "UTF-8")
+        } catch (_: Exception) {
+            s
+        }
+    }
+
+    private fun escapeDoubleQuotes(s: String): String =
+        s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+
     private fun safeSubstring(s: String, maxChars: Int): String {
         if (s.length <= maxChars) return s
         var end = maxChars
