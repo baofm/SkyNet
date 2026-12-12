@@ -256,6 +256,22 @@ impl FlowStore {
         guard.iter().find(|f| f.id == id).cloned()
     }
 
+    /// Update the captured response body and metrics for a streaming/SSE flow in place.
+    pub fn update_response_body(&self, id: u64, res_body: &[u8], res_size: usize, duration_ms: u64) {
+        let mut guard = self.flows.write().unwrap();
+        if let Some(flow) = guard.iter_mut().rev().find(|f| f.id == id) {
+            let res_ce = find_header(&flow.res_headers, "content-encoding").map(str::to_string);
+            let res_capped = cap_slice(res_body, MAX_BODY_BYTES);
+            let decoded = decode_body(res_body, res_ce.as_deref(), &flow.content_type, MAX_BODY_BYTES);
+            flow.res_size = res_size;
+            flow.duration_ms = duration_ms;
+            flow.res_body_base64 = BASE64_STANDARD.encode(res_capped);
+            flow.res_body_text = decoded.text;
+            flow.res_is_binary = decoded.binary;
+            flow.res_text_truncated = decoded.truncated;
+        }
+    }
+
     pub fn query(&self, filter: &FlowFilter) -> (Vec<FlowSummary>, usize) {
         let limit = if filter.limit == 0 {
             200

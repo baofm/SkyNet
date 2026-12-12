@@ -1,17 +1,21 @@
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::breakpoint::DEFAULT_BREAKPOINT_TIMEOUT;
@@ -20,9 +24,39 @@ use crate::proc_uid;
 use crate::rules::apply_header_overrides;
 use crate::state::AppState;
 use crate::store::{
-    decode_body_for_display, find_header, now_timestamp_ms, NewFlow, WsFrame,
+    decode_body_for_display, find_header, now_timestamp_ms, NewFlow, WsFrame, MAX_BODY_BYTES,
     MAX_WS_FRAME_PREVIEW_BYTES,
 };
+
+type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+struct ChannelBody {
+    rx: mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+fn full_proxy_body(bytes: Bytes) -> ProxyBody {
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
+
+pub struct UpstreamStream {
+    pub status: StatusCode,
+    pub headers: Vec<(String, String)>,
+    pub body: Incoming,
+    pub remote_addr: String,
+    pub started: Instant,
+}
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -38,6 +72,7 @@ pub struct UpstreamResponse {
     pub status: StatusCode,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+    #[allow(dead_code)]
     pub remote_addr: String,
     pub duration_ms: u64,
 }
@@ -402,7 +437,7 @@ async fn forward_and_record(
     fallback_addr: Option<SocketAddr>,
     uid: Option<u32>,
     state: &Arc<AppState>,
-) -> Response<Full<Bytes>> {
+) -> Response<ProxyBody> {
     let timestamp_ms = now_timestamp_ms();
     let started = Instant::now();
 
@@ -598,7 +633,13 @@ async fn forward_and_record(
         }
     }
 
-    match send_upstream_request(
+    let has_response_breakpoint = should_record
+        && state
+            .breakpoints
+            .matches_phase(method.as_str(), &full_url, "response")
+            .is_some();
+
+    match send_upstream_streaming(
         Arc::clone(&state.upstream_tls),
         scheme,
         &host,
@@ -618,16 +659,28 @@ async fn forward_and_record(
                 }
             }
 
-            // 3. Breakpoint (response phase)
-            if should_record
-                && state
-                    .breakpoints
-                    .matches_phase(method.as_str(), &full_url, "response")
-                    .is_some()
-            {
+            // 3. Breakpoint (response phase) requires buffering full body before returning to client.
+            if has_response_breakpoint {
+                let mut res_body = match tokio::time::timeout(UPSTREAM_TIMEOUT, up.body.collect())
+                    .await
+                {
+                    Ok(Ok(collected)) => collected.to_bytes(),
+                    Ok(Err(err)) => {
+                        return error_response(
+                            StatusCode::BAD_GATEWAY,
+                            &format!("Failed to read upstream response body: {err}"),
+                        );
+                    }
+                    Err(_) => {
+                        return error_response(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "Timed out reading upstream response body",
+                        );
+                    }
+                };
                 let ct = find_header(&up.headers, "content-type").unwrap_or_default();
                 let ce = find_header(&up.headers, "content-encoding");
-                let (orig_res_body_text, _) = decode_body_for_display(&up.body, ce, ct);
+                let (orig_res_body_text, _) = decode_body_for_display(&res_body, ce, ct);
                 if let Some(res) = state
                     .breakpoints
                     .pause(
@@ -681,41 +734,154 @@ async fn forward_and_record(
                     }
                     if let Some(new_body) = res.body_text {
                         if new_body != orig_res_body_text {
-                            up.body = Bytes::from(new_body.into_bytes());
+                            res_body = Bytes::from(new_body.into_bytes());
                             up.headers
                                 .retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
                         }
                     }
                 }
+
+                if should_record {
+                    state.store.insert(NewFlow {
+                        uid,
+                        method: method.to_string(),
+                        scheme: scheme.to_string(),
+                        host: host.clone(),
+                        port,
+                        path: path_and_query,
+                        url: full_url,
+                        protocol: version_str,
+                        status: up.status.as_u16(),
+                        remote_addr: up.remote_addr,
+                        req_headers,
+                        res_headers: up.headers.clone(),
+                        req_body: req_body_bytes.to_vec(),
+                        res_body: res_body.to_vec(),
+                        req_size,
+                        res_size: res_body.len(),
+                        duration_ms: up.started.elapsed().as_millis() as u64,
+                        timestamp_ms,
+                        error: None,
+                        rewritten,
+                        matched_rule: matched_rule_name,
+                    });
+                }
+
+                return build_http_response(up.status, &up.headers, res_body);
             }
 
-            if should_record {
-                state.store.insert(NewFlow {
+            // Streaming forwarding: immediately relay frames to client without waiting for EOF.
+            let is_sse = find_header(&up.headers, "content-type")
+                .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+                .unwrap_or(false);
+            let effective_protocol = if is_sse {
+                "SSE".to_string()
+            } else {
+                version_str
+            };
+
+            let sse_flow_id = if should_record && is_sse {
+                Some(state.store.insert(NewFlow {
                     uid,
                     method: method.to_string(),
                     scheme: scheme.to_string(),
                     host: host.clone(),
                     port,
-                    path: path_and_query,
-                    url: full_url,
-                    protocol: version_str,
+                    path: path_and_query.clone(),
+                    url: full_url.clone(),
+                    protocol: effective_protocol.clone(),
                     status: up.status.as_u16(),
-                    remote_addr: up.remote_addr,
-                    req_headers,
+                    remote_addr: up.remote_addr.clone(),
+                    req_headers: req_headers.clone(),
                     res_headers: up.headers.clone(),
                     req_body: req_body_bytes.to_vec(),
-                    res_body: up.body.to_vec(),
+                    res_body: Vec::new(),
                     req_size,
-                    res_size: up.body.len(),
-                    duration_ms: up.duration_ms,
+                    res_size: 0,
+                    duration_ms: up.started.elapsed().as_millis() as u64,
                     timestamp_ms,
                     error: None,
                     rewritten,
-                    matched_rule: matched_rule_name,
-                });
-            }
+                    matched_rule: matched_rule_name.clone(),
+                }))
+            } else {
+                None
+            };
 
-            build_http_response(up.status, &up.headers, up.body)
+            let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(32);
+            let status = up.status;
+            let res_headers_for_client = up.headers.clone();
+            let state_bg = Arc::clone(state);
+            let scheme_bg = scheme.to_string();
+
+            tokio::spawn(async move {
+                let mut captured = Vec::new();
+                let mut total_res_size = 0usize;
+                let mut incoming = up.body;
+
+                while let Some(frame_res) = incoming.frame().await {
+                    match frame_res {
+                        Ok(frame) => {
+                            if let Some(data) = frame.data_ref() {
+                                total_res_size += data.len();
+                                if captured.len() < MAX_BODY_BYTES {
+                                    let remain = MAX_BODY_BYTES - captured.len();
+                                    let take = data.len().min(remain);
+                                    captured.extend_from_slice(&data[..take]);
+                                }
+                                if let Some(fid) = sse_flow_id {
+                                    state_bg.store.update_response_body(
+                                        fid,
+                                        &captured,
+                                        total_res_size,
+                                        up.started.elapsed().as_millis() as u64,
+                                    );
+                                }
+                            }
+                            if tx.send(Ok(frame)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            break;
+                        }
+                    }
+                }
+
+                let duration_ms = up.started.elapsed().as_millis() as u64;
+                if let Some(fid) = sse_flow_id {
+                    state_bg
+                        .store
+                        .update_response_body(fid, &captured, total_res_size, duration_ms);
+                } else if should_record {
+                    state_bg.store.insert(NewFlow {
+                        uid,
+                        method: method.to_string(),
+                        scheme: scheme_bg,
+                        host,
+                        port,
+                        path: path_and_query,
+                        url: full_url,
+                        protocol: effective_protocol,
+                        status: status.as_u16(),
+                        remote_addr: up.remote_addr,
+                        req_headers,
+                        res_headers: up.headers,
+                        req_body: req_body_bytes.to_vec(),
+                        res_body: captured,
+                        req_size,
+                        res_size: total_res_size,
+                        duration_ms,
+                        timestamp_ms,
+                        error: None,
+                        rewritten,
+                        matched_rule: matched_rule_name,
+                    });
+                }
+            });
+
+            build_streaming_http_response(status, &res_headers_for_client, ChannelBody { rx })
         }
         Err(err) => {
             let err_msg = format!("{err:#}");
@@ -754,7 +920,7 @@ fn build_http_response(
     status: StatusCode,
     headers: &[(String, String)],
     body: Bytes,
-) -> Response<Full<Bytes>> {
+) -> Response<ProxyBody> {
     let mut builder = Response::builder().status(status);
     for (k, v) in headers {
         if is_hop_by_hop(k) || k.eq_ignore_ascii_case("content-length") {
@@ -769,7 +935,29 @@ fn build_http_response(
     }
     builder = builder.header(http::header::CONTENT_LENGTH, body.len().to_string());
     builder
-        .body(Full::new(body))
+        .body(full_proxy_body(body))
+        .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "Response build error"))
+}
+
+fn build_streaming_http_response(
+    status: StatusCode,
+    headers: &[(String, String)],
+    body: ChannelBody,
+) -> Response<ProxyBody> {
+    let mut builder = Response::builder().status(status);
+    for (k, v) in headers {
+        if is_hop_by_hop(k) {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            builder = builder.header(name, val);
+        }
+    }
+    builder
+        .body(body.boxed())
         .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "Response build error"))
 }
 
@@ -795,7 +983,7 @@ async fn handle_websocket_upgrade(
     timestamp_ms: i64,
     started: Instant,
     state: &Arc<AppState>,
-) -> Response<Full<Bytes>> {
+) -> Response<ProxyBody> {
     let method = req.method().clone();
     let req_headers: Vec<(String, String)> = req
         .headers()
@@ -918,7 +1106,7 @@ async fn complete_websocket_handshake<U>(
     timestamp_ms: i64,
     started: Instant,
     state: &Arc<AppState>,
-) -> Response<Full<Bytes>>
+) -> Response<ProxyBody>
 where
     U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1055,7 +1243,7 @@ where
             }
         }
         builder
-            .body(Full::new(Bytes::new()))
+            .body(full_proxy_body(Bytes::new()))
             .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "WS 101 build error"))
     } else {
         if should_record {
@@ -1336,9 +1524,9 @@ fn format_ws_payload(opcode_num: u8, payload: &[u8], total_len: usize) -> String
     }
 }
 
-/// Shared outbound HTTP/1.1 (HTTP & HTTPS) client used by both the proxy and `/api/replay`.
+/// Shared outbound HTTP/1.1 & HTTP/2 streaming client: returns immediately once response headers arrive.
 #[allow(clippy::too_many_arguments)]
-pub async fn send_upstream_request(
+pub async fn send_upstream_streaming(
     tls_cfg: Arc<rustls::ClientConfig>,
     scheme: &str,
     host: &str,
@@ -1348,7 +1536,7 @@ pub async fn send_upstream_request(
     path_and_query: &str,
     headers: &[(String, String)],
     body: Bytes,
-) -> Result<UpstreamResponse> {
+) -> Result<UpstreamStream> {
     let started = Instant::now();
 
     let tcp = if let Some(addr) = fallback_addr {
@@ -1415,17 +1603,53 @@ pub async fn send_upstream_request(
 
     let status = resp.status();
     let res_headers = headers_to_vec(resp.headers());
-    let res_body = tokio::time::timeout(UPSTREAM_TIMEOUT, resp.into_body().collect())
+
+    Ok(UpstreamStream {
+        status,
+        headers: res_headers,
+        body: resp.into_body(),
+        remote_addr,
+        started,
+    })
+}
+
+/// Shared outbound buffered HTTP/1.1 & HTTP/2 client used by `/api/replay`.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_upstream_request(
+    tls_cfg: Arc<rustls::ClientConfig>,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    fallback_addr: Option<SocketAddr>,
+    method: Method,
+    path_and_query: &str,
+    headers: &[(String, String)],
+    body: Bytes,
+) -> Result<UpstreamResponse> {
+    let up = send_upstream_streaming(
+        tls_cfg,
+        scheme,
+        host,
+        port,
+        fallback_addr,
+        method,
+        path_and_query,
+        headers,
+        body,
+    )
+    .await?;
+
+    let res_body = tokio::time::timeout(UPSTREAM_TIMEOUT, up.body.collect())
         .await
         .context("timed out reading upstream response body")??
         .to_bytes();
 
     Ok(UpstreamResponse {
-        status,
-        headers: res_headers,
+        status: up.status,
+        headers: up.headers,
         body: res_body,
-        remote_addr,
-        duration_ms: started.elapsed().as_millis() as u64,
+        remote_addr: up.remote_addr,
+        duration_ms: up.started.elapsed().as_millis() as u64,
     })
 }
 
@@ -1569,11 +1793,11 @@ fn is_hop_by_hop(name: &str) -> bool {
         || name.eq_ignore_ascii_case("proxy-authorization")
 }
 
-fn error_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+fn error_response(status: StatusCode, msg: &str) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
         .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Full::new(Bytes::from(msg.to_string())))
+        .body(full_proxy_body(Bytes::from(msg.to_string())))
         .unwrap()
 }
 
@@ -1974,5 +2198,106 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(flows[0].protocol, "HTTP/2.0");
         assert_eq!(flows[0].path, "/h2-test");
+    }
+
+    #[tokio::test]
+    async fn test_sse_streaming_forwards_chunks_before_eof() {
+        use crate::ca::CaManager;
+        use crate::iptables::IptablesManager;
+        use crate::store::FlowFilter;
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = mock_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                let ev1 = "data: hello\n\n";
+                let _ = sock
+                    .write_all(format!("{:x}\r\n{}\r\n", ev1.len(), ev1).as_bytes())
+                    .await;
+                let _ = sock.flush().await;
+                // Wait until test confirms client received chunk 1 before sending chunk 2 & EOF
+                let _ = release_rx.await;
+                let ev2 = "data: world\n\n";
+                let _ = sock
+                    .write_all(format!("{:x}\r\n{}\r\n0\r\n\r\n", ev2.len(), ev2).as_bytes())
+                    .await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = CaManager::load_or_create(dir.path()).unwrap();
+        let ipt = IptablesManager::new(false, 18080, 18081);
+        let state = AppState::new(18080, 18081, dir.path(), ca, ipt);
+        state.capture.write().unwrap().capturing = true;
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = serve_mitm_http(
+                server_io,
+                "http".to_string(),
+                "127.0.0.1".to_string(),
+                mock_addr.port(),
+                Some(mock_addr),
+                Some(10234),
+                srv_state,
+            )
+            .await;
+        });
+
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/events")
+            .header("host", format!("127.0.0.1:{}", mock_addr.port()))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(3), sender.send_request(req))
+            .await
+            .expect("headers must arrive before SSE EOF")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut body = resp.into_body();
+        let first_frame = tokio::time::timeout(Duration::from_secs(3), body.frame())
+            .await
+            .expect("first SSE chunk must arrive before upstream EOF")
+            .unwrap()
+            .unwrap();
+        let first_bytes = first_frame.into_data().unwrap();
+        assert_eq!(&first_bytes[..], b"data: hello\n\n");
+
+        // Verify flow is already visible in store as SSE while stream is open
+        let (flows, total) = state.store.query(&FlowFilter {
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(total, 1);
+        assert_eq!(flows[0].protocol, "SSE");
+
+        // Now release upstream to send second event & close
+        let _ = release_tx.send(());
+        let rest = body.collect().await.unwrap().to_bytes();
+        assert_eq!(&rest[..], b"data: world\n\n");
+
+        // Wait briefly for background capture task to flush final update
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let detail = state.store.get(flows[0].id).unwrap();
+        assert_eq!(detail.res_body_text, "data: hello\n\ndata: world\n\n");
     }
 }
