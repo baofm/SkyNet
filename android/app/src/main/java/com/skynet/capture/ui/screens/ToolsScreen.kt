@@ -92,6 +92,8 @@ fun ToolsScreen(
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
+            ProtobufSchemaCard()
+
             // 1. Environment Status Card (Root, Daemon, LSPosed)
             Card(
                 modifier = Modifier.fillMaxWidth(),

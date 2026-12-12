@@ -50,6 +50,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -74,6 +76,7 @@ import com.skynet.capture.core.BodyFormatter
 import com.skynet.capture.core.BodyPreview
 import com.skynet.capture.core.BodyViewMode
 import com.skynet.capture.core.FormattedBodyResult
+import com.skynet.capture.core.ProtobufSchemaStore
 import com.skynet.capture.data.model.FlowDetail
 import com.skynet.capture.data.model.ReplayResponse
 import com.skynet.capture.data.model.WsFrame
@@ -186,6 +189,9 @@ fun FlowDetailScreen(
                         isBinary = flow.reqIsBinary,
                         textTruncated = flow.reqTextTruncated,
                         wireSize = flow.reqSize,
+                        host = flow.host,
+                        path = flow.path,
+                        response = false,
                         onCopiedToast = onCopiedToast
                     )
                 }
@@ -197,6 +203,9 @@ fun FlowDetailScreen(
                         isBinary = flow.resIsBinary,
                         textTruncated = flow.resTextTruncated,
                         wireSize = flow.resSize,
+                        host = flow.host,
+                        path = flow.path,
+                        response = true,
                         onCopiedToast = onCopiedToast
                     )
                 }
@@ -310,15 +319,49 @@ private fun MessageTab(
     isBinary: Boolean,
     textTruncated: Boolean?,
     wireSize: Long,
+    host: String,
+    path: String,
+    response: Boolean,
     onCopiedToast: (String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val schemaStore = remember { ProtobufSchemaStore.get(context) }
+    val catalog by schemaStore.catalog.collectAsState()
+    var explicitType by remember(host, path, response, catalog.schema) {
+        mutableStateOf(schemaStore.selectedType(host, path, response))
+    }
+    var showTypePicker by remember { mutableStateOf(false) }
+    LaunchedEffect(schemaStore) { schemaStore.load() }
+    if (showTypePicker) {
+        ProtobufTypeDialog(
+            schema = catalog.schema,
+            selected = explicitType,
+            onSelect = { type ->
+                schemaStore.selectType(host, path, response, type)
+                explicitType = type
+                showTypePicker = false
+            },
+            onDismiss = { showTypePicker = false }
+        )
+    }
 
-    val prepared by produceState<BodyPreview?>(null, bodyText, bodyBase64, isBinary, textTruncated, wireSize, headers) {
+    val mayUseProtobuf = remember(isBinary, explicitType, headers) {
+        isBinary || explicitType != null || headers.any { header ->
+            header.firstOrNull().equals("content-type", ignoreCase = true) &&
+                header.getOrNull(1)?.let { it.contains("grpc", ignoreCase = true) || it.contains("protobuf", ignoreCase = true) } == true
+        }
+    }
+    val prepared by produceState<BodyPreview?>(
+        null, bodyText, bodyBase64, isBinary, textTruncated, wireSize, headers, path, response,
+        catalog.schema, catalog.loaded, explicitType, mayUseProtobuf
+    ) {
+        value = null
+        if (mayUseProtobuf && !catalog.loaded) return@produceState
         value = withContext(Dispatchers.Default) {
-            BodyFormatter.preparePreview(bodyText, bodyBase64, isBinary, textTruncated, wireSize, headers)
+            val message = catalog.schema?.message(path, response, explicitType)
+            BodyFormatter.preparePreview(bodyText, bodyBase64, isBinary, textTruncated, wireSize, headers, message)
         }
     }
     val body = prepared
@@ -506,6 +549,16 @@ private fun MessageTab(
             }
         }
 
+        if (body.grpc != null || isBinary) {
+            item(key = "protobuf_type") {
+                TextButton(onClick = { showTypePicker = true }) {
+                    Text(if (explicitType == null) "Protobuf 协议：自动匹配 · 选择消息类型" else "消息类型：" + explicitType)
+                }
+                if (explicitType != null && catalog.schema?.message(path, response, explicitType) == null) {
+                    Text("所选消息类型未加载，请重新导入协议或选择类型。", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
         if (viewMode == BodyViewMode.JSON && body.grpc?.json != null) {
             item(key = "grpc_format") {
                 Text(body.grpc.note, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 8.dp))

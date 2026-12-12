@@ -66,6 +66,7 @@ android {
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            pickFirsts += "google/protobuf/*.proto"
         }
     }
 }
@@ -91,6 +92,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.protobuf:protobuf-javalite:4.33.5")
+    implementation("com.squareup.wire:wire-schema-jvm:5.3.1")
 
     // LSPosed / Xposed API (provided at runtime by LSPosed framework)
     compileOnly("de.robv.android.xposed:api:82")

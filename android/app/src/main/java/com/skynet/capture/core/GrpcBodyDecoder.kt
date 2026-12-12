@@ -1,19 +1,14 @@
 package com.skynet.capture.core
 
-import com.google.protobuf.ByteString
 import com.google.protobuf.CodedInputStream
 import com.google.protobuf.InvalidProtocolBufferException
-import com.google.protobuf.WireFormat
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.nio.ByteBuffer
-import java.util.Base64
 import java.util.zip.GZIPInputStream
 import java.util.zip.InflaterInputStream
 
@@ -22,13 +17,11 @@ class GrpcBodyPreview(val json: String?, val note: String)
 internal object GrpcBodyDecoder {
     private const val MAX_DECODED_BYTES = 1024 * 1024
     private const val MAX_FRAMES = 128
-    private const val MAX_FIELDS = 16_384
-    private const val MAX_DEPTH = 12
 
-    fun decode(wire: ByteArray, encoding: String?, captureTruncated: Boolean): GrpcBodyPreview {
+    fun decode(wire: ByteArray, encoding: String?, captureTruncated: Boolean, definition: ProtobufMessage? = null): GrpcBodyPreview {
         val input = ByteBuffer.wrap(wire) // gRPC frame lengths are big-endian.
         val frames = mutableListOf<JsonElement>()
-        val parser = Fields()
+        val parser = ProtobufFields(definition)
         var remainingBytes = MAX_DECODED_BYTES
         var note = ""
         try {
@@ -90,60 +83,33 @@ internal object GrpcBodyDecoder {
             return GrpcBodyPreview(null, "gRPC · ${note.ifEmpty { "没有可预览的消息" }}，可切换到 Hex 查看原始字节。")
         }
         val json = if (frames.size == 1) frames[0] else JsonArray(frames)
-        val description = "gRPC / Protobuf · 按字段编号显示，嵌套结构为推断结果"
+        val description = description(definition, parser, "gRPC / Protobuf")
         return GrpcBodyPreview(json.toString(), if (note.isEmpty()) description else "$description；$note")
     }
 
-    private class Fields {
-        private var remaining = MAX_FIELDS
-        var exhausted = false
-            private set
-
-        fun message(input: CodedInputStream, depth: Int, allowPartial: Boolean = false): JsonObject {
-            val fields = linkedMapOf<Int, MutableList<JsonElement>>()
-            try {
-                while (!input.isAtEnd) {
-                    if (remaining == 0) {
-                        exhausted = true
-                        break
-                    }
-                    remaining--
-                    val tag = input.readTag()
-                    val value = when (WireFormat.getTagWireType(tag)) {
-                        WireFormat.WIRETYPE_VARINT -> {
-                            val n = input.readUInt64().toULong()
-                            if (n <= 9_007_199_254_740_991uL) JsonPrimitive(n.toLong()) else JsonPrimitive(n.toString())
-                        }
-                        WireFormat.WIRETYPE_FIXED32 -> JsonPrimitive("0x" + input.readFixed32().toUInt().toString(16).padStart(8, '0'))
-                        WireFormat.WIRETYPE_FIXED64 -> JsonPrimitive("0x" + input.readFixed64().toULong().toString(16).padStart(16, '0'))
-                        WireFormat.WIRETYPE_LENGTH_DELIMITED -> lengthDelimited(input.readBytes(), depth)
-                        else -> throw InvalidProtocolBufferException("Unsupported wire type")
-                    }
-                    fields.getOrPut(WireFormat.getTagFieldNumber(tag)) { mutableListOf() }.add(value)
-                }
-            } catch (e: InvalidProtocolBufferException) {
-                if (!allowPartial) throw e
+    fun decodeProtobuf(wire: ByteArray, captureTruncated: Boolean, definition: ProtobufMessage?): GrpcBodyPreview {
+        val parser = ProtobufFields(definition)
+        return try {
+            val limited = wire.size > MAX_DECODED_BYTES
+            val input = CodedInputStream.newInstance(wire, 0, minOf(wire.size, MAX_DECODED_BYTES))
+            val json = parser.message(input, allowPartial = captureTruncated || limited)
+            val note = when {
+                limited || parser.exhausted -> "；已达到预览上限"
+                captureTruncated -> "；正文未保存完整"
+                else -> ""
             }
-            return JsonObject(fields.entries.associate { (number, values) ->
-                number.toString() to (values.singleOrNull() ?: JsonArray(values))
-            })
+            GrpcBodyPreview(json.toString(), description(definition, parser, "Protobuf") + note)
+        } catch (_: InvalidProtocolBufferException) {
+            GrpcBodyPreview(null, "Protobuf 解码失败，协议可能不匹配，可切换到 Hex 查看原始字节。")
         }
+    }
 
-        private fun lengthDelimited(bytes: ByteString, depth: Int): JsonElement {
-            if (bytes.isValidUtf8) {
-                val text = bytes.toStringUtf8()
-                if (text.none { it.isISOControl() && it !in "\t\n\r" }) {
-                    return EncodedJsonPreview.value(text) ?: JsonPrimitive(text)
-                }
-            }
-            if (depth < MAX_DEPTH) {
-                try {
-                    return message(bytes.newCodedInput(), depth + 1)
-                } catch (_: InvalidProtocolBufferException) {
-                    // A length-delimited field can also be packed scalars or arbitrary bytes.
-                }
-            }
-            return JsonObject(mapOf("base64" to JsonPrimitive(Base64.getEncoder().encodeToString(bytes.toByteArray()))))
+    private fun description(definition: ProtobufMessage?, parser: ProtobufFields, format: String): String {
+        if (definition == null) return format + " · 未匹配协议，暂按字段编号显示；可在工具中导入 .proto，或选择消息类型"
+        return format + " · " + definition.name + when {
+            parser.hasMismatch -> "；部分字段与协议类型不符，已保留在 @unknown 中"
+            parser.hasUnknown -> "；协议未定义的字段保留在 @unknown 中"
+            else -> ""
         }
     }
 }

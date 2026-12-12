@@ -63,7 +63,8 @@ object BodyFormatter {
         isBinary: Boolean,
         textTruncated: Boolean?,
         wireSize: Long,
-        headers: List<List<String>> = emptyList()
+        headers: List<List<String>> = emptyList(),
+        protobufMessage: ProtobufMessage? = null
     ): BodyPreview {
         val storedBytes = if (base64.isEmpty()) text.length else estimateBase64DecodedSize(base64)
         var truncated = textTruncated ?: (wireSize > storedBytes && base64.isNotEmpty())
@@ -71,10 +72,17 @@ object BodyFormatter {
             it.firstOrNull()?.equals(name, ignoreCase = true) == true
         }?.getOrNull(1)
         val mime = header("content-type")?.substringBefore(';')?.trim()
-        if (base64.isNotEmpty() && (mime.equals("application/grpc", true) || mime.equals("application/grpc+proto", true))) {
+        val grpcMime = mime.equals("application/grpc", true) || mime.equals("application/grpc+proto", true)
+        if (base64.isNotEmpty() && grpcMime) {
             val (wire, _) = decodeBase64PrefixSafe(base64, MAX_CAPTURE_BYTES)
-            val grpc = GrpcBodyDecoder.decode(wire, header("grpc-encoding"), wireSize > wire.size || storedBytes > wire.size)
+            val grpc = GrpcBodyDecoder.decode(wire, header("grpc-encoding"), truncated || wireSize > wire.size || storedBytes > wire.size, protobufMessage)
             return BodyPreview(text, isBinary, grpc.json != null, truncated, storedBytes, grpc)
+        }
+        val protobufMime = mime?.lowercase(Locale.ROOT) in setOf("application/protobuf", "application/x-protobuf", "application/vnd.google.protobuf")
+        if (base64.isNotEmpty() && (protobufMime || protobufMessage != null)) {
+            val (wire, _) = decodeBase64PrefixSafe(base64, MAX_CAPTURE_BYTES)
+            val protobuf = GrpcBodyDecoder.decodeProtobuf(wire, truncated || wireSize > wire.size || storedBytes > wire.size, protobufMessage)
+            return BodyPreview(text, isBinary, protobuf.json != null, truncated, storedBytes, protobuf)
         }
         var source = text
         // Older daemons may mark a JSON prefix binary when the last UTF-8 character was cut.
