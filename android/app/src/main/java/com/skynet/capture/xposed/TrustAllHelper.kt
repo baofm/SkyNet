@@ -17,7 +17,18 @@ import javax.net.ssl.X509ExtendedTrustManager
 @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager", "BadHostnameVerifier")
 object TrustAllHelper {
 
-    val trustManager: X509ExtendedTrustManager = object : X509ExtendedTrustManager() {
+    /**
+     * Public [X509ExtendedTrustManager] that also exposes Android's Conscrypt /
+     * [android.net.http.X509TrustManagerExtensions] reflection contract:
+     * - `checkServerTrusted(X509Certificate[], String, String): List<X509Certificate>`
+     * - `checkServerTrusted(X509Certificate[], byte[], byte[], String, String): List<X509Certificate>` (API 34+)
+     * - `isSameTrustConfiguration(String, String): Boolean`
+     *
+     * Without these public methods on a public class, `new X509TrustManagerExtensions(tm)`
+     * (used by Chromium / WebView / TTWebView `X509Util`) throws `IllegalArgumentException`
+     * and leaves the WebView without any trust manager, breaking ALL HTTPS connections.
+     */
+    class TrustAllX509TrustManager : X509ExtendedTrustManager() {
         override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
         override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
         override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) = Unit
@@ -25,7 +36,31 @@ object TrustAllHelper {
         override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) = Unit
         override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) = Unit
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+
+        @Suppress("unused")
+        fun checkServerTrusted(
+            chain: Array<X509Certificate>?,
+            authType: String?,
+            host: String?
+        ): List<X509Certificate> = chain?.filterNotNull() ?: emptyList()
+
+        @Suppress("unused")
+        fun checkServerTrusted(
+            chain: Array<X509Certificate>?,
+            ocspData: ByteArray?,
+            tlsSctData: ByteArray?,
+            authType: String?,
+            host: String?
+        ): List<X509Certificate> = chain?.filterNotNull() ?: emptyList()
+
+        @Suppress("unused")
+        fun isSameTrustConfiguration(hostname1: String?, hostname2: String?): Boolean = true
+
+        @Suppress("unused")
+        fun isUserAddedCertificate(cert: X509Certificate?): Boolean = false
     }
+
+    val trustManager: X509ExtendedTrustManager = TrustAllX509TrustManager()
 
     val trustManagers: Array<TrustManager> = arrayOf(trustManager)
 

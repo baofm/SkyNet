@@ -33,6 +33,7 @@ object SslUnpinningHooks {
     private const val TAG = "[SkyNet-JustTrustMe]"
     private val hookedKeys = ConcurrentHashMap.newKeySet<String>()
     private val hookedWebViewClients = ConcurrentHashMap.newKeySet<String>()
+    private val hookedClassLoaders = ConcurrentHashMap.newKeySet<Int>()
 
     fun installAll(lpparam: XC_LoadPackage.LoadPackageParam, config: XposedConfig): List<String> {
         val installed = mutableListOf<String>()
@@ -46,6 +47,7 @@ object SslUnpinningHooks {
             if (hookConscryptTrustManagerImpl(cl, "org.conscrypt.TrustManagerImpl", verbose)) installed += "OrgConscrypt.TrustManagerImpl"
             if (hookConscryptCertPinManager(cl, verbose)) installed += "Conscrypt.CertPinManager"
             if (hookNetworkSecurityTrustManager(cl, verbose)) installed += "NetworkSecurityTrustManager"
+            if (hookX509TrustManagerExtensions(verbose)) installed += "X509TrustManagerExtensions"
             if (hookTrustManagerFactory(verbose)) installed += "TrustManagerFactory"
             if (hookJavaSslContext(verbose)) installed += "SSLContext.init"
             if (hookHttpsUrlConnection(verbose)) installed += "HttpsURLConnection"
@@ -53,6 +55,7 @@ object SslUnpinningHooks {
             if (hookOkHttp2(cl, verbose)) installed += "OkHttp2"
             if (hookCronet(cl, "org.chromium.net", verbose)) installed += "Cronet"
             if (hookCronet(cl, "com.ttnet.org.chromium.net", verbose)) installed += "TTNet.Cronet"
+            if (hookDynamicChromiumClassLoaders(verbose)) installed += "DynamicChromiumCL"
             if (hookTrustKit(cl, verbose)) installed += "TrustKit"
             if (hookApacheHttpClient(cl, verbose)) installed += "ApacheHttpClient"
         } else if (config.bypassNoProxy) {
@@ -165,7 +168,7 @@ object SslUnpinningHooks {
                 if (verbose) log("NetworkSecurityTrustManager.checkServerTrusted bypassed")
                 val method = param.method as? Method
                 return if (method != null && List::class.java.isAssignableFrom(method.returnType)) {
-                    ArrayList<X509Certificate>()
+                    extractCertList(param.args)
                 } else {
                     null
                 }
@@ -173,6 +176,21 @@ object SslUnpinningHooks {
         }) || hooked
 
         return hooked
+    }
+
+    // 4b. Android X509TrustManagerExtensions — used by Chromium / WebView / TTWebView X509Util
+    private fun hookX509TrustManagerExtensions(verbose: Boolean): Boolean {
+        val clazz = try {
+            Class.forName("android.net.http.X509TrustManagerExtensions")
+        } catch (_: Throwable) {
+            return false
+        }
+        return hookAllOnce(clazz, "checkServerTrusted", object : XC_MethodReplacement() {
+            override fun replaceHookedMethod(param: MethodHookParam): Any {
+                if (verbose) log("X509TrustManagerExtensions.checkServerTrusted bypassed")
+                return extractCertList(param.args)
+            }
+        })
     }
 
     // 5. TrustManagerFactory.getTrustManagers() -> return TrustAll managers
@@ -433,6 +451,41 @@ object SslUnpinningHooks {
         }
 
         return hooked
+    }
+
+    // 9c. Dynamically loaded Chromium WebViews (e.g. ByteDance TTWebView / XWeb / X5)
+    //     which load org.chromium.net.X509Util in a separate DexClassLoader/PathClassLoader.
+    private fun hookDynamicChromiumClassLoaders(verbose: Boolean): Boolean {
+        val key = "0:dalvik.system.BaseDexClassLoader#<init>"
+        if (!hookedKeys.add(key)) {
+            return true
+        }
+        return try {
+            val baseDexCl = Class.forName("dalvik.system.BaseDexClassLoader")
+            val unhooks = XposedBridge.hookAllConstructors(baseDexCl, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val newCl = param.thisObject as? ClassLoader ?: return
+                    if (!hookedClassLoaders.add(System.identityHashCode(newCl))) return
+                    try {
+                        val h1 = hookCronet(newCl, "org.chromium.net", verbose)
+                        val h2 = hookCronet(newCl, "com.ttnet.org.chromium.net", verbose)
+                        if (h1 || h2) {
+                            log("Hooked dynamic Chromium ClassLoader: ${newCl.javaClass.name} (chromium=$h1, ttnet=$h2)")
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            })
+            if (unhooks.isNotEmpty()) {
+                true
+            } else {
+                hookedKeys.remove(key)
+                false
+            }
+        } catch (_: Throwable) {
+            hookedKeys.remove(key)
+            false
+        }
     }
 
     // 10. Android WebViewClient.onReceivedSslError — hooks base class AND all runtime subclasses!

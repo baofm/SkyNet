@@ -260,10 +260,20 @@ class DaemonController(
             """.trimIndent()
         }
 
-        val fullScript = "$magiskSetup\n$liveMount"
+        val userCaSetup = """
+            USER_CA_DIR='/data/misc/user/0/cacerts-added'
+            mkdir -p "${'$'}USER_CA_DIR"
+            cp -f '$certPath' "${'$'}USER_CA_DIR/$safeHash"
+            chown system:system "${'$'}USER_CA_DIR" "${'$'}USER_CA_DIR/$safeHash" 2>/dev/null || true
+            chmod 755 "${'$'}USER_CA_DIR"
+            chmod 644 "${'$'}USER_CA_DIR/$safeHash"
+            chcon u:object_r:misc_user_data_file:s0 "${'$'}USER_CA_DIR" "${'$'}USER_CA_DIR/$safeHash" 2>/dev/null || true
+        """.trimIndent()
+
+        val fullScript = "$magiskSetup\n$userCaSetup\n$liveMount"
         val res = RootManager.exec(fullScript, timeoutMs = 20_000L, globalMountNamespace = true)
         return if (res.isSuccess) {
-            Result.success("系统 CA 证书安装成功 ($safeHash)，已即时生效并写入 Magisk 持久化模块")
+            Result.success("系统与用户 CA 证书安装成功 ($safeHash)，已即时生效并兼容 Chromium/WebView 内核")
         } else {
             Result.failure(IllegalStateException("安装系统证书失败: ${res.combinedOutput}"))
         }
