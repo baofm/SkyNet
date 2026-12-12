@@ -36,6 +36,7 @@ import com.skynet.capture.service.FloatingWindowService
 import com.skynet.capture.ui.screens.AppFilterScreen
 import com.skynet.capture.ui.screens.BreakpointEditorDialog
 import com.skynet.capture.ui.screens.CaptureScreen
+import com.skynet.capture.ui.screens.CreateRewriteRuleScreen
 import com.skynet.capture.ui.screens.FlowDetailScreen
 import com.skynet.capture.ui.screens.RulesScreen
 import com.skynet.capture.ui.screens.ToolsScreen
@@ -47,6 +48,7 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by remember { mutableIntStateOf(0) }
     var showBreakpointDialog by remember { mutableStateOf(false) }
+    var showCreateRewritePage by remember { mutableStateOf(false) }
 
     val handleToggleFloatingWindow: () -> Unit = {
         if (!Settings.canDrawOverlays(context)) {
@@ -82,6 +84,25 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
             2 -> viewModel.ensureInstalledAppsLoaded()
             3 -> if (state.isDaemonOnline && state.caInfo == null) viewModel.refreshCaInfo()
         }
+    }
+
+    if (showCreateRewritePage) {
+        BackHandler { showCreateRewritePage = false }
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            contentWindowInsets = WindowInsets(0, 0, 0, 0)
+        ) { padding ->
+            Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+                CreateRewriteRuleScreen(
+                    onBack = { showCreateRewritePage = false },
+                    onSave = { req ->
+                        showCreateRewritePage = false
+                        viewModel.createRewriteRule(req)
+                    }
+                )
+            }
+        }
+        return
     }
 
     val detail = state.selectedFlowDetail
@@ -203,7 +224,7 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
                 1 -> RulesScreen(
                     state = state,
                     onRefresh = { viewModel.refreshRules() },
-                    onCreateRewriteRule = { viewModel.createRewriteRule(it) },
+                    onOpenCreateRewriteRule = { showCreateRewritePage = true },
                     onToggleRewriteRule = { viewModel.toggleRewriteRule(it) },
                     onDeleteRewriteRule = { viewModel.deleteRewriteRule(it) },
                     onCreateBreakpointRule = { viewModel.createBreakpointRule(it) },

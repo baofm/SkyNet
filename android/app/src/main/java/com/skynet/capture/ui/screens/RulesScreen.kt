@@ -24,8 +24,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
 import com.skynet.capture.ui.theme.SkyNetIcons
@@ -82,7 +82,7 @@ import com.skynet.capture.ui.SkyNetUiState
 fun RulesScreen(
     state: SkyNetUiState,
     onRefresh: () -> Unit,
-    onCreateRewriteRule: (CreateRewriteRuleRequest) -> Unit,
+    onOpenCreateRewriteRule: () -> Unit,
     onToggleRewriteRule: (Long) -> Unit,
     onDeleteRewriteRule: (Long) -> Unit,
     onCreateBreakpointRule: (CreateBreakpointRuleRequest) -> Unit,
@@ -91,7 +91,6 @@ fun RulesScreen(
     onOpenPendingBreakpoint: () -> Unit
 ) {
     var selectedSubTab by remember { mutableIntStateOf(0) }
-    var showCreateRewriteDialog by remember { mutableStateOf(false) }
     var showCreateBreakpointDialog by remember { mutableStateOf(false) }
 
     Scaffold(
@@ -119,7 +118,7 @@ fun RulesScreen(
             FloatingActionButton(
                 onClick = {
                     if (selectedSubTab == 0) {
-                        showCreateRewriteDialog = true
+                        onOpenCreateRewriteRule()
                     } else {
                         showCreateBreakpointDialog = true
                     }
@@ -169,16 +168,6 @@ fun RulesScreen(
                 )
             }
         }
-    }
-
-    if (showCreateRewriteDialog) {
-        CreateRewriteRuleDialog(
-            onDismiss = { showCreateRewriteDialog = false },
-            onConfirm = { req ->
-                showCreateRewriteDialog = false
-                onCreateRewriteRule(req)
-            }
-        )
     }
 
     if (showCreateBreakpointDialog) {
@@ -578,9 +567,9 @@ private fun BreakpointRulesList(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CreateRewriteRuleDialog(
-    onDismiss: () -> Unit,
-    onConfirm: (CreateRewriteRuleRequest) -> Unit
+fun CreateRewriteRuleScreen(
+    onBack: () -> Unit,
+    onSave: (CreateRewriteRuleRequest) -> Unit
 ) {
     var name by remember { mutableStateOf("") }
     var urlPattern by remember { mutableStateOf("") }
@@ -606,70 +595,71 @@ private fun CreateRewriteRuleDialog(
     }
     val canSave = urlPattern.isNotBlank() && (actionType != "map_remote" || mapRemoteUrl.isNotBlank())
 
-    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.72f).dp
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
+    fun submitRule() {
+        val reqHeaders = parseHeaderLines(addReqHeadersText)
+        val resHeaders = parseHeaderLines(addResHeadersText)
+        val rmReq = removeReqHeadersText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+        val rmRes = removeResHeadersText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+        onSave(
+            CreateRewriteRuleRequest(
+                name = name.trim().ifBlank { urlPattern.trim() },
+                enabled = true,
+                urlPattern = urlPattern.trim(),
+                method = method,
+                actionType = actionType,
+                addReqHeaders = if (actionType != "map_local") reqHeaders else emptyList(),
+                addResHeaders = resHeaders,
+                removeReqHeaders = if (actionType != "map_local") rmReq else emptyList(),
+                removeResHeaders = rmRes,
+                mockStatus = mockStatus.toIntOrNull() ?: 200,
+                mockContentType = mockContentType.trim().ifBlank { "application/json" },
+                mockBody = mockBody,
+                mapRemoteUrl = if (actionType == "map_remote") mapRemoteUrl.trim() else "",
+                resBodyReplaceFrom = if (actionType != "map_local") resBodyReplaceFrom else "",
+                resBodyReplaceTo = if (actionType != "map_local") resBodyReplaceTo else "",
+                delayMs = delayMsText.toLongOrNull() ?: 0L
+            )
         )
-    ) {
-        Box(
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                title = {
+                    Column {
+                        Text("新建重写 / Mock 规则", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "保存后立即生效，无需重启抓包",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                actions = {
+                    TextButton(
+                        onClick = ::submitRule,
+                        enabled = canSave
+                    ) {
+                        Text("保存", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .clickable(onClick = onDismiss),
-            contentAlignment = Alignment.BottomCenter
+                .padding(innerPadding)
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = maxSheetHeight)
-                    .clickable(enabled = false, onClick = {}),
-                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 6.dp
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .imePadding()
-                ) {
-            // Header bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 18.dp, end = 8.dp, top = 14.dp, bottom = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "新建重写 / Mock 规则",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "保存后立即生效，无需重启抓包",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Default.Close, contentDescription = "关闭")
-                }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            // Scrollable form body
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
                 // 1. Action Type Section
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -977,59 +967,20 @@ private fun CreateRewriteRuleDialog(
                         }
                     }
                 }
-            }
 
-            // Bottom Action Bar
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
+            // Bottom Save Button
+            Spacer(modifier = Modifier.height(4.dp))
+            Button(
+                onClick = ::submitRule,
+                enabled = canSave,
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    .height(48.dp)
             ) {
-                OutlinedButton(
-                    onClick = onDismiss,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("取消")
-                }
-                Button(
-                    onClick = {
-                        val reqHeaders = parseHeaderLines(addReqHeadersText)
-                        val resHeaders = parseHeaderLines(addResHeadersText)
-                        val rmReq = removeReqHeadersText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
-                        val rmRes = removeResHeadersText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
-                        onConfirm(
-                            CreateRewriteRuleRequest(
-                                name = name.trim().ifBlank { urlPattern.trim() },
-                                enabled = true,
-                                urlPattern = urlPattern.trim(),
-                                method = method,
-                                actionType = actionType,
-                                addReqHeaders = if (actionType != "map_local") reqHeaders else emptyList(),
-                                addResHeaders = resHeaders,
-                                removeReqHeaders = if (actionType != "map_local") rmReq else emptyList(),
-                                removeResHeaders = rmRes,
-                                mockStatus = mockStatus.toIntOrNull() ?: 200,
-                                mockContentType = mockContentType.trim().ifBlank { "application/json" },
-                                mockBody = mockBody,
-                                mapRemoteUrl = if (actionType == "map_remote") mapRemoteUrl.trim() else "",
-                                resBodyReplaceFrom = if (actionType != "map_local") resBodyReplaceFrom else "",
-                                resBodyReplaceTo = if (actionType != "map_local") resBodyReplaceTo else "",
-                                delayMs = delayMsText.toLongOrNull() ?: 0L
-                            )
-                        )
-                    },
-                    enabled = canSave,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1.6f)
-                ) {
-                    Text("保存规则")
-                }
+                Text("保存规则", fontWeight = FontWeight.SemiBold)
             }
-                }
-            }
+            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 }
