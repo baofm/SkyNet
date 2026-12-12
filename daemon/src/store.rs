@@ -554,6 +554,10 @@ fn decode_body(
         } else if enc.contains("deflate") {
             decompress_limited(ZlibDecoder::new(raw), probe_limit)
                 .or_else(|| decompress_limited(DeflateDecoder::new(raw), probe_limit))
+        } else if enc.contains("zstd") {
+            ruzstd::StreamingDecoder::new(raw)
+                .ok()
+                .and_then(|dec| decompress_limited(dec, probe_limit))
         } else {
             None
         }
@@ -931,5 +935,19 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(total_res_hdr, 1);
+    }
+
+    #[test]
+    fn test_zstd_body_decompression() {
+        // Valid RFC 8878 zstd frame with Single_Segment_Flag=1, FCS=13, Raw_Block(13 bytes, last=1)
+        let payload = br#"{"zstd":true}"#;
+        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, payload.len() as u8];
+        let block_hdr: u32 = ((payload.len() as u32) << 3) | 1;
+        frame.extend_from_slice(&block_hdr.to_le_bytes()[..3]);
+        frame.extend_from_slice(payload);
+
+        let (text, is_binary) = decode_body_for_display(&frame, Some("zstd"), "application/json");
+        assert!(!is_binary);
+        assert_eq!(text, r#"{"zstd":true}"#);
     }
 }

@@ -124,8 +124,9 @@ async fn handle_transparent_connection(
             return tcp_passthrough(stream, orig_dst).await;
         }
 
-        let server_cfg = state.ca.server_config_for_host(&target_host)?;
-        let acceptor = TlsAcceptor::from(server_cfg);
+        let mut server_cfg = (*state.ca.server_config_for_host(&target_host)?).clone();
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
         let tls_stream = match acceptor.accept(stream).await {
             Ok(s) => s,
             Err(err) => {
@@ -166,7 +167,7 @@ async fn handle_transparent_connection(
             }
         };
 
-        return serve_mitm_http1(
+        return serve_mitm_http(
             tls_stream,
             "https".to_string(),
             target_host,
@@ -180,7 +181,7 @@ async fn handle_transparent_connection(
 
     // Plain HTTP/1.1 detection
     if capturing && looks_like_http(&peek_buf[..n]) {
-        return serve_mitm_http1(
+        return serve_mitm_http(
             stream,
             "http".to_string(),
             orig_dst.ip().to_string(),
@@ -279,8 +280,9 @@ async fn handle_explicit_connect(
             return Ok(());
         }
 
-        let server_cfg = state.ca.server_config_for_host(&target_host)?;
-        let acceptor = TlsAcceptor::from(server_cfg);
+        let mut server_cfg = (*state.ca.server_config_for_host(&target_host)?).clone();
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
         let tls_stream = match acceptor.accept(stream).await {
             Ok(s) => s,
             Err(err) => {
@@ -292,7 +294,7 @@ async fn handle_explicit_connect(
             }
         };
 
-        return serve_mitm_http1(
+        return serve_mitm_http(
             tls_stream,
             "https".to_string(),
             target_host,
@@ -312,7 +314,7 @@ async fn handle_explicit_connect(
     Ok(())
 }
 
-async fn serve_mitm_http1<S>(
+async fn serve_mitm_http<S>(
     io: S,
     scheme: String,
     default_host: String,
@@ -343,12 +345,13 @@ where
         }
     });
 
-    hyper::server::conn::http1::Builder::new()
-        .preserve_header_case(true)
-        .serve_connection(TokioIo::new(io), service)
-        .with_upgrades()
+    let mut builder =
+        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    builder.http1().preserve_header_case(true);
+    builder
+        .serve_connection_with_upgrades(TokioIo::new(io), service)
         .await
-        .map_err(|e| anyhow!("HTTP/1.1 MITM connection error: {e}"))
+        .map_err(|e| anyhow!("HTTP MITM connection error: {e}"))
 }
 
 async fn serve_explicit_plain_http1(
@@ -413,7 +416,8 @@ async fn forward_and_record(
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
 
-    // Determine effective host & port (prefer Host header for plain HTTP when default_host is an IP)
+    // Determine effective host & port (prefer Host header for plain HTTP when default_host is an IP,
+    // or URI authority for HTTP/2 requests where :authority replaces Host).
     let (host, port) = if let Some(hh) = req
         .headers()
         .get(http::header::HOST)
@@ -422,6 +426,12 @@ async fn forward_and_record(
         let (h, p) = split_host_port(hh, default_port);
         if scheme == "http" && !h.is_empty() {
             (h, p)
+        } else {
+            (default_host.to_string(), default_port)
+        }
+    } else if let Some(uri_host) = uri.host() {
+        if !uri_host.is_empty() && (scheme == "http" || default_host.is_empty()) {
+            (uri_host.to_string(), uri.port_u16().unwrap_or(default_port))
         } else {
             (default_host.to_string(), default_port)
         }
@@ -1356,47 +1366,6 @@ pub async fn send_upstream_request(
         .map(|a| a.to_string())
         .unwrap_or_else(|_| format!("{host}:{port}"));
 
-    let uri: Uri = path_and_query
-        .parse()
-        .with_context(|| format!("invalid request path: {path_and_query}"))?;
-
-    let mut req_builder = Request::builder().method(method).uri(uri);
-    let mut has_host = false;
-
-    for (k, v) in headers {
-        if is_hop_by_hop(k) || k.eq_ignore_ascii_case("content-length") {
-            continue;
-        }
-        if k.eq_ignore_ascii_case("host") {
-            has_host = true;
-        }
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            req_builder = req_builder.header(name, val);
-        }
-    }
-
-    if !has_host {
-        let host_header = if (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
-        {
-            host.to_string()
-        } else {
-            format!("{host}:{port}")
-        };
-        req_builder = req_builder.header(http::header::HOST, host_header);
-    }
-
-    if !body.is_empty() {
-        req_builder = req_builder.header(http::header::CONTENT_LENGTH, body.len().to_string());
-    }
-    req_builder = req_builder.header(http::header::CONNECTION, "close");
-
-    let out_req = req_builder
-        .body(Full::new(body))
-        .context("failed to build upstream HTTP request")?;
-
     let resp = if scheme.eq_ignore_ascii_case("https") {
         let server_name = ServerName::try_from(host.to_string())
             .map_err(|_| anyhow!("invalid TLS ServerName: {host}"))?;
@@ -1404,9 +1373,44 @@ pub async fn send_upstream_request(
         let tls_stream = tokio::time::timeout(UPSTREAM_TIMEOUT, connector.connect(server_name, tcp))
             .await
             .context("upstream TLS handshake timed out")??;
-        execute_http1_exchange(tls_stream, out_req).await?
+        let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+        if is_h2 {
+            let h2_req = build_upstream_request(
+                scheme,
+                host,
+                port,
+                method,
+                path_and_query,
+                headers,
+                body,
+                true,
+            )?;
+            execute_http2_exchange(tls_stream, h2_req).await?
+        } else {
+            let h1_req = build_upstream_request(
+                scheme,
+                host,
+                port,
+                method,
+                path_and_query,
+                headers,
+                body,
+                false,
+            )?;
+            execute_http1_exchange(tls_stream, h1_req).await?
+        }
     } else {
-        execute_http1_exchange(tcp, out_req).await?
+        let h1_req = build_upstream_request(
+            scheme,
+            host,
+            port,
+            method,
+            path_and_query,
+            headers,
+            body,
+            false,
+        )?;
+        execute_http1_exchange(tcp, h1_req).await?
     };
 
     let status = resp.status();
@@ -1423,6 +1427,98 @@ pub async fn send_upstream_request(
         remote_addr,
         duration_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_upstream_request(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    method: Method,
+    path_and_query: &str,
+    headers: &[(String, String)],
+    body: Bytes,
+    is_h2: bool,
+) -> Result<Request<Full<Bytes>>> {
+    let uri: Uri = if is_h2 {
+        build_full_url(scheme, host, port, path_and_query)
+            .parse()
+            .with_context(|| format!("invalid HTTP/2 upstream URI for {host}:{port}{path_and_query}"))?
+    } else {
+        path_and_query
+            .parse()
+            .with_context(|| format!("invalid request path: {path_and_query}"))?
+    };
+
+    let mut req_builder = Request::builder().method(method).uri(uri);
+    if is_h2 {
+        req_builder = req_builder.version(http::Version::HTTP_2);
+    }
+
+    let mut has_host = false;
+    for (k, v) in headers {
+        if is_hop_by_hop(k) || k.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        if is_h2 && k.eq_ignore_ascii_case("host") {
+            // HTTP/2 uses :authority from URI instead of Host header
+            continue;
+        }
+        if k.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            req_builder = req_builder.header(name, val);
+        }
+    }
+
+    if !is_h2 && !has_host {
+        let host_header = if (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+        {
+            host.to_string()
+        } else {
+            format!("{host}:{port}")
+        };
+        req_builder = req_builder.header(http::header::HOST, host_header);
+    }
+
+    if !body.is_empty() {
+        req_builder = req_builder.header(http::header::CONTENT_LENGTH, body.len().to_string());
+    }
+    if !is_h2 {
+        req_builder = req_builder.header(http::header::CONNECTION, "close");
+    }
+
+    req_builder
+        .body(Full::new(body))
+        .context("failed to build upstream HTTP request")
+}
+
+async fn execute_http2_exchange<S>(
+    io: S,
+    req: Request<Full<Bytes>>,
+) -> Result<Response<Incoming>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), TokioIo::new(io))
+            .await
+            .context("upstream HTTP/2 handshake failed")?;
+
+    tokio::spawn(async move {
+        if let Err(err) = conn.await {
+            tracing::debug!("upstream HTTP/2 connection driver closed: {err}");
+        }
+    });
+
+    let resp = tokio::time::timeout(UPSTREAM_TIMEOUT, sender.send_request(req))
+        .await
+        .context("upstream HTTP/2 request timed out")??;
+    Ok(resp)
 }
 
 async fn execute_http1_exchange<S>(
@@ -1803,5 +1899,80 @@ mod tests {
 
         assert_eq!(frames[2].opcode, "close");
         assert_eq!(frames[2].payload_text, "close(1000): bye");
+    }
+
+    #[tokio::test]
+    async fn test_http2_mitm_server_records_h2_flow() {
+        use crate::ca::CaManager;
+        use crate::iptables::IptablesManager;
+        use crate::store::FlowFilter;
+
+        // Start a tiny local HTTP upstream
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = mock_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"h2":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = CaManager::load_or_create(dir.path()).unwrap();
+        let ipt = IptablesManager::new(false, 18080, 18081);
+        let state = AppState::new(18080, 18081, dir.path(), ca, ipt);
+        state.capture.write().unwrap().capturing = true;
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = serve_mitm_http(
+                server_io,
+                "http".to_string(),
+                "127.0.0.1".to_string(),
+                mock_addr.port(),
+                Some(mock_addr),
+                Some(10234),
+                srv_state,
+            )
+            .await;
+        });
+
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            TokioIo::new(client_io),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://127.0.0.1:{}/h2-test", mock_addr.port()))
+            .version(http::Version::HTTP_2)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], br#"{"h2":"ok"}"#);
+
+        let (flows, total) = state.store.query(&FlowFilter {
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(total, 1);
+        assert_eq!(flows[0].protocol, "HTTP/2.0");
+        assert_eq!(flows[0].path, "/h2-test");
     }
 }

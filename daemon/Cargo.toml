@@ -10,8 +10,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync"
 
 # HTTP server & client
 axum = { version = "0.8", features = ["json", "query"] }
-hyper = { version = "1", features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }
 http = "1"
 http-body-util = "0.1"
 bytes = "1"
@@ -32,6 +32,7 @@ md-5 = "0.10"
 base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 brotli = "7"
+ruzstd = "0.7"
 
 # Serialization & data structures
 serde = { version = "1", features = ["derive"] }
