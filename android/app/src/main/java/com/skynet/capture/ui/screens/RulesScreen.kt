@@ -1,5 +1,6 @@
 package com.skynet.capture.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -13,6 +14,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
 import com.skynet.capture.ui.theme.SkyNetIcons
@@ -33,9 +37,11 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -46,6 +52,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -566,11 +573,13 @@ private fun BreakpointRulesList(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CreateRewriteRuleDialog(
     onDismiss: () -> Unit,
     onConfirm: (CreateRewriteRuleRequest) -> Unit
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var name by remember { mutableStateOf("") }
     var urlPattern by remember { mutableStateOf("") }
     var method by remember { mutableStateOf("") }
@@ -579,230 +588,427 @@ private fun CreateRewriteRuleDialog(
     var mockContentType by remember { mutableStateOf("application/json") }
     var mockBody by remember { mutableStateOf("{\"mock\":true}") }
     var addReqHeadersText by remember { mutableStateOf("") }
-    var addResHeadersText by remember { mutableStateOf("X-SkyNet-Mock: true") }
+    var addResHeadersText by remember { mutableStateOf("") }
     var removeReqHeadersText by remember { mutableStateOf("") }
     var removeResHeadersText by remember { mutableStateOf("") }
     var mapRemoteUrl by remember { mutableStateOf("") }
     var resBodyReplaceFrom by remember { mutableStateOf("") }
     var resBodyReplaceTo by remember { mutableStateOf("") }
     var delayMsText by remember { mutableStateOf("") }
+    var showAdvanced by remember { mutableStateOf(false) }
 
-    AlertDialog(
+    val actionDescription = when (actionType) {
+        "map_local" -> "不请求真实服务器，直接返回下方自定义的本地 Mock 响应（适合前端/客户端离线调试）。"
+        "map_remote" -> "将命中请求透明转发到目标测试/预发环境地址，自动保留原路径与参数。"
+        else -> "正常请求服务器，同时按规则修改请求/响应头或替换响应体中的指定内容。"
+    }
+    val canSave = urlPattern.isNotBlank() && (actionType != "map_remote" || mapRemoteUrl.isNotBlank())
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text("新建重写 / Mock 规则") },
-        text = {
+        sheetState = sheetState,
+        dragHandle = null
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+        ) {
+            // Header bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 8.dp, top = 14.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "新建重写 / Mock 规则",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "保存后立即生效，无需重启抓包",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "关闭")
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            // Scrollable form body
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 460.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("规则名称") },
-                    placeholder = { Text("例如: Mock 天气接口") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = urlPattern,
-                    onValueChange = { urlPattern = it },
-                    label = { Text("URL 匹配子串 / 模式") },
-                    placeholder = { Text("api.example.com/v1/config") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Text("HTTP 方法", style = MaterialTheme.typography.labelMedium)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf("" to "任意", "GET" to "GET", "POST" to "POST", "PUT" to "PUT", "DELETE" to "DELETE")
-                        .forEach { (value, label) ->
+                // 1. Action Type Section
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "1. 选择规则类型",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(
+                            "map_local" to "本地 Mock",
+                            "map_remote" to "远程映射",
+                            "rewrite_headers" to "内容重写"
+                        ).forEach { (type, label) ->
                             FilterChip(
-                                selected = method == value,
-                                onClick = { method = value },
-                                label = { Text(label) }
+                                selected = actionType == type,
+                                onClick = { actionType = type },
+                                label = { Text(label) },
+                                modifier = Modifier.weight(1f)
                             )
                         }
-                }
-
-                Text("动作类型", style = MaterialTheme.typography.labelMedium)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilterChip(
-                        selected = actionType == "map_local",
-                        onClick = { actionType = "map_local" },
-                        label = { Text("Map Local") }
-                    )
-                    FilterChip(
-                        selected = actionType == "map_remote",
-                        onClick = { actionType = "map_remote" },
-                        label = { Text("Map Remote") }
-                    )
-                    FilterChip(
-                        selected = actionType == "rewrite_headers",
-                        onClick = { actionType = "rewrite_headers" },
-                        label = { Text("Rewrite") }
-                    )
-                }
-
-                if (actionType == "map_local") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = mockStatus,
-                            onValueChange = { mockStatus = it.filter { ch -> ch.isDigit() } },
-                            label = { Text("状态码") },
-                            singleLine = true,
-                            modifier = Modifier.width(100.dp)
-                        )
-                        OutlinedTextField(
-                            value = mockContentType,
-                            onValueChange = { mockContentType = it },
-                            label = { Text("Content-Type") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = actionDescription,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                         )
                     }
-                    OutlinedTextField(
-                        value = mockBody,
-                        onValueChange = { mockBody = it },
-                        label = { Text("Mock 响应体 (Body)") },
-                        minLines = 3,
-                        maxLines = 6,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = addResHeadersText,
-                        onValueChange = { addResHeadersText = it },
-                        label = { Text("附加响应头 (可选, Key: Value)") },
-                        minLines = 2,
-                        maxLines = 4,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                } else {
-                    if (actionType == "map_remote") {
+                }
+
+                // 2. Match Conditions Card
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "2. 匹配条件",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                         OutlinedTextField(
-                            value = mapRemoteUrl,
-                            onValueChange = { mapRemoteUrl = it },
-                            label = { Text("目标地址 (Map Remote URL)") },
-                            placeholder = { Text("https://staging.example.com:8443") },
+                            value = urlPattern,
+                            onValueChange = { urlPattern = it },
+                            label = { Text("URL 匹配模式（必填）") },
+                            placeholder = { Text("子串或通配符 *，如 api.example.com/v1/config") },
                             singleLine = true,
+                            shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth()
                         )
-                    }
-                    OutlinedTextField(
-                        value = addReqHeadersText,
-                        onValueChange = { addReqHeadersText = it },
-                        label = { Text("添加/覆盖请求头 (Key: Value 每行一条)") },
-                        placeholder = { Text("X-Debug: 1") },
-                        minLines = 2,
-                        maxLines = 4,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = removeReqHeadersText,
-                        onValueChange = { removeReqHeadersText = it },
-                        label = { Text("删除请求头 (逗号或换行分隔，可选)") },
-                        placeholder = { Text("If-None-Match, If-Modified-Since") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = addResHeadersText,
-                        onValueChange = { addResHeadersText = it },
-                        label = { Text("添加/覆盖响应头 (Key: Value 每行一条)") },
-                        placeholder = { Text("Access-Control-Allow-Origin: *") },
-                        minLines = 2,
-                        maxLines = 4,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = removeResHeadersText,
-                        onValueChange = { removeResHeadersText = it },
-                        label = { Text("删除响应头 (逗号或换行分隔，可选)") },
-                        placeholder = { Text("Content-Security-Policy") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
-                            value = resBodyReplaceFrom,
-                            onValueChange = { resBodyReplaceFrom = it },
-                            label = { Text("响应体查找") },
-                            placeholder = { Text("false") },
+                            value = name,
+                            onValueChange = { name = it },
+                            label = { Text("规则名称（选填）") },
+                            placeholder = { Text("留空将自动使用 URL 模式") },
                             singleLine = true,
-                            modifier = Modifier.weight(1f)
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
                         )
-                        OutlinedTextField(
-                            value = resBodyReplaceTo,
-                            onValueChange = { resBodyReplaceTo = it },
-                            label = { Text("替换为") },
-                            placeholder = { Text("true") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "方法:",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            listOf("" to "任意", "GET" to "GET", "POST" to "POST", "PUT" to "PUT", "DELETE" to "DELETE")
+                                .forEach { (value, label) ->
+                                    FilterChip(
+                                        selected = method == value,
+                                        onClick = { method = value },
+                                        label = { Text(label) }
+                                    )
+                                }
+                        }
                     }
                 }
 
-                OutlinedTextField(
-                    value = delayMsText,
-                    onValueChange = { delayMsText = it.filter { ch -> ch.isDigit() } },
-                    label = { Text("延迟注入 / 弱网模拟 (ms，可选)") },
-                    placeholder = { Text("0") },
-                    singleLine = true,
+                // 3. Action-specific Configuration Card
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val reqHeaders = parseHeaderLines(addReqHeadersText)
-                    val resHeaders = parseHeaderLines(addResHeadersText)
-                    val rmReq = removeReqHeadersText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
-                    val rmRes = removeResHeadersText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
-                    onConfirm(
-                        CreateRewriteRuleRequest(
-                            name = name.trim().ifBlank { urlPattern.trim() },
-                            enabled = true,
-                            urlPattern = urlPattern.trim(),
-                            method = method,
-                            actionType = actionType,
-                            addReqHeaders = if (actionType != "map_local") reqHeaders else emptyList(),
-                            addResHeaders = resHeaders,
-                            removeReqHeaders = if (actionType != "map_local") rmReq else emptyList(),
-                            removeResHeaders = rmRes,
-                            mockStatus = mockStatus.toIntOrNull() ?: 200,
-                            mockContentType = mockContentType.trim().ifBlank { "application/json" },
-                            mockBody = mockBody,
-                            mapRemoteUrl = if (actionType == "map_remote") mapRemoteUrl.trim() else "",
-                            resBodyReplaceFrom = if (actionType != "map_local") resBodyReplaceFrom else "",
-                            resBodyReplaceTo = if (actionType != "map_local") resBodyReplaceTo else "",
-                            delayMs = delayMsText.toLongOrNull() ?: 0L
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = when (actionType) {
+                                "map_local" -> "3. Mock 响应内容"
+                                "map_remote" -> "3. 目标环境地址"
+                                else -> "3. 重写内容"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
                         )
-                    )
-                },
-                enabled = urlPattern.isNotBlank() && (actionType != "map_remote" || mapRemoteUrl.isNotBlank())
-            ) {
-                Text("保存")
+
+                        when (actionType) {
+                            "map_local" -> {
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedTextField(
+                                        value = mockStatus,
+                                        onValueChange = { mockStatus = it.filter { ch -> ch.isDigit() } },
+                                        label = { Text("状态码") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.width(104.dp)
+                                    )
+                                    OutlinedTextField(
+                                        value = mockContentType,
+                                        onValueChange = { mockContentType = it },
+                                        label = { Text("Content-Type") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = mockBody,
+                                    onValueChange = { mockBody = it },
+                                    label = { Text("Mock 响应体 (Body)") },
+                                    minLines = 4,
+                                    maxLines = 8,
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            "map_remote" -> {
+                                OutlinedTextField(
+                                    value = mapRemoteUrl,
+                                    onValueChange = { mapRemoteUrl = it },
+                                    label = { Text("目标地址 URL（必填）") },
+                                    placeholder = { Text("https://staging.example.com:8443") },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            else -> {
+                                OutlinedTextField(
+                                    value = addReqHeadersText,
+                                    onValueChange = { addReqHeadersText = it },
+                                    label = { Text("添加/覆盖请求头 (Key: Value 每行一条)") },
+                                    placeholder = { Text("X-Debug: 1") },
+                                    minLines = 2,
+                                    maxLines = 4,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = addResHeadersText,
+                                    onValueChange = { addResHeadersText = it },
+                                    label = { Text("添加/覆盖响应头 (Key: Value 每行一条)") },
+                                    placeholder = { Text("Access-Control-Allow-Origin: *") },
+                                    minLines = 2,
+                                    maxLines = 4,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = resBodyReplaceFrom,
+                                        onValueChange = { resBodyReplaceFrom = it },
+                                        label = { Text("响应体查找") },
+                                        placeholder = { Text("\"vip\":false") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = resBodyReplaceTo,
+                                        onValueChange = { resBodyReplaceTo = it },
+                                        label = { Text("替换为") },
+                                        placeholder = { Text("\"vip\":true") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Collapsible Advanced Options (keeps main form clean & spacious)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showAdvanced = !showAdvanced },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "高级选项（延迟注入 / 删除 Header / 附加头）",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (showAdvanced) "收起" else "展开",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        if (showAdvanced) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedTextField(
+                                    value = delayMsText,
+                                    onValueChange = { delayMsText = it.filter { ch -> ch.isDigit() } },
+                                    label = { Text("延迟注入 / 弱网模拟 (ms)") },
+                                    placeholder = { Text("0") },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("0", "500", "2000", "5000").forEach { preset ->
+                                        FilterChip(
+                                            selected = delayMsText == preset,
+                                            onClick = { delayMsText = if (preset == "0") "" else preset },
+                                            label = { Text(if (preset == "0") "无延迟" else "${preset}ms") }
+                                        )
+                                    }
+                                }
+                                if (actionType != "rewrite_headers") {
+                                    OutlinedTextField(
+                                        value = addResHeadersText,
+                                        onValueChange = { addResHeadersText = it },
+                                        label = { Text("附加响应头 (Key: Value 每行一条)") },
+                                        placeholder = { Text("X-SkyNet-Mock: true") },
+                                        minLines = 2,
+                                        maxLines = 4,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                if (actionType != "map_local") {
+                                    if (actionType == "map_remote") {
+                                        OutlinedTextField(
+                                            value = addReqHeadersText,
+                                            onValueChange = { addReqHeadersText = it },
+                                            label = { Text("附加请求头 (Key: Value 每行一条)") },
+                                            minLines = 2,
+                                            maxLines = 4,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = removeReqHeadersText,
+                                        onValueChange = { removeReqHeadersText = it },
+                                        label = { Text("删除请求头 (逗号分隔)") },
+                                        placeholder = { Text("If-None-Match, If-Modified-Since") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = removeResHeadersText,
+                                        onValueChange = { removeResHeadersText = it },
+                                        label = { Text("删除响应头 (逗号分隔)") },
+                                        placeholder = { Text("Content-Security-Policy") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
+
+            // Bottom Action Bar
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("取消")
+                }
+                Button(
+                    onClick = {
+                        val reqHeaders = parseHeaderLines(addReqHeadersText)
+                        val resHeaders = parseHeaderLines(addResHeadersText)
+                        val rmReq = removeReqHeadersText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+                        val rmRes = removeResHeadersText.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+                        onConfirm(
+                            CreateRewriteRuleRequest(
+                                name = name.trim().ifBlank { urlPattern.trim() },
+                                enabled = true,
+                                urlPattern = urlPattern.trim(),
+                                method = method,
+                                actionType = actionType,
+                                addReqHeaders = if (actionType != "map_local") reqHeaders else emptyList(),
+                                addResHeaders = resHeaders,
+                                removeReqHeaders = if (actionType != "map_local") rmReq else emptyList(),
+                                removeResHeaders = rmRes,
+                                mockStatus = mockStatus.toIntOrNull() ?: 200,
+                                mockContentType = mockContentType.trim().ifBlank { "application/json" },
+                                mockBody = mockBody,
+                                mapRemoteUrl = if (actionType == "map_remote") mapRemoteUrl.trim() else "",
+                                resBodyReplaceFrom = if (actionType != "map_local") resBodyReplaceFrom else "",
+                                resBodyReplaceTo = if (actionType != "map_local") resBodyReplaceTo else "",
+                                delayMs = delayMsText.toLongOrNull() ?: 0L
+                            )
+                        )
+                    },
+                    enabled = canSave,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1.6f)
+                ) {
+                    Text("保存规则")
+                }
             }
         }
-    )
+    }
 }
 
 @Composable
