@@ -42,14 +42,14 @@ pub struct UpstreamResponse {
     pub duration_ms: u64,
 }
 
-/// Start the local proxy listener on `0.0.0.0:<proxy_port>` so iptables REDIRECT works across all interfaces.
+/// Start the local proxy listener on dual-stack `[::]:<proxy_port>` (falling back to `0.0.0.0`)
+/// so both `iptables` (IPv4) and `ip6tables` (IPv6) REDIRECT work across all interfaces.
 pub async fn run_proxy_server(state: Arc<AppState>) -> Result<()> {
-    let addr = SocketAddr::from(([0, 0, 0, 0], state.proxy_port));
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind proxy listener on {addr}"))?;
+    let (listener, bound_addr) = bind_dual_stack_proxy(state.proxy_port).await?;
 
-    tracing::info!("Proxy server listening on http://{addr} (transparent + explicit HTTP/CONNECT)");
+    tracing::info!(
+        "Proxy server listening on http://{bound_addr} (dual-stack transparent + explicit HTTP/CONNECT)"
+    );
 
     loop {
         let (stream, peer_addr) = match listener.accept().await {
@@ -1482,12 +1482,51 @@ fn error_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 }
 
 fn build_full_url(scheme: &str, host: &str, port: u16, path_and_query: &str) -> String {
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
     let is_default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
     if is_default {
-        format!("{scheme}://{host}{path_and_query}")
+        format!("{scheme}://{formatted_host}{path_and_query}")
     } else {
-        format!("{scheme}://{host}:{port}{path_and_query}")
+        format!("{scheme}://{formatted_host}:{port}{path_and_query}")
     }
+}
+
+async fn bind_dual_stack_proxy(port: u16) -> Result<(TcpListener, SocketAddr)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        if let Ok(socket) = tokio::net::TcpSocket::new_v6() {
+            let _ = socket.set_reuseaddr(true);
+            let v6only: libc::c_int = 0;
+            unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    (&v6only as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+            let v6_addr = SocketAddr::from(([0u16; 8], port));
+            if socket.bind(v6_addr).is_ok() {
+                if let Ok(listener) = socket.listen(1024) {
+                    let local = listener.local_addr().unwrap_or(v6_addr);
+                    return Ok((listener, local));
+                }
+            }
+        }
+    }
+
+    let v4_addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = TcpListener::bind(v4_addr)
+        .await
+        .with_context(|| format!("failed to bind proxy listener on {v4_addr}"))?;
+    let local = listener.local_addr().unwrap_or(v4_addr);
+    Ok((listener, local))
 }
 
 pub fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {

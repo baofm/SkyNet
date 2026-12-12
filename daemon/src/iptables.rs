@@ -26,13 +26,28 @@ impl IptablesManager {
         self.enabled
     }
 
-    /// Build the ordered list of `iptables` argument vectors for NAT REDIRECT rules.
+    /// Build the ordered list of `iptables` (IPv4) argument vectors for NAT REDIRECT rules.
     /// Extracted as a pure helper so rule generation can be unit-tested on any platform.
     pub fn build_nat_commands(&self, cfg: &CaptureConfig, own_uid: u32) -> Vec<Vec<String>> {
+        self.build_nat_commands_for_family(cfg, own_uid, false)
+    }
+
+    /// Build the ordered list of `ip6tables` (IPv6) argument vectors for NAT REDIRECT rules.
+    pub fn build_nat6_commands(&self, cfg: &CaptureConfig, own_uid: u32) -> Vec<Vec<String>> {
+        self.build_nat_commands_for_family(cfg, own_uid, true)
+    }
+
+    fn build_nat_commands_for_family(
+        &self,
+        cfg: &CaptureConfig,
+        own_uid: u32,
+        ipv6: bool,
+    ) -> Vec<Vec<String>> {
         let mut cmds: Vec<Vec<String>> = Vec::new();
         let port_str = self.proxy_port.to_string();
         let api_port_str = self.api_port.to_string();
         let own_uid_str = own_uid.to_string();
+        let loopback = if ipv6 { "::1/128" } else { "127.0.0.0/8" };
 
         let push = |cmds: &mut Vec<Vec<String>>, args: &[&str]| {
             cmds.push(args.iter().map(|s| s.to_string()).collect());
@@ -43,7 +58,7 @@ impl IptablesManager {
         // Never intercept loopback traffic
         push(
             &mut cmds,
-            &["-t", "nat", "-A", NAT_CHAIN, "-d", "127.0.0.0/8", "-j", "RETURN"],
+            &["-t", "nat", "-A", NAT_CHAIN, "-d", loopback, "-j", "RETURN"],
         );
         // Never intercept root (uid 0) or the daemon's own outbound connections
         push(
@@ -281,7 +296,132 @@ impl IptablesManager {
         cmds
     }
 
-    /// Apply NAT REDIRECT rules (and optional QUIC UDP/443 DROP rules).
+    /// Build the ordered list of QUIC (UDP/443 DROP) commands for IPv4 (`ipv6=false`) or IPv6 (`ipv6=true`).
+    pub fn build_quic_commands_for_family(
+        &self,
+        cfg: &CaptureConfig,
+        own_uid: u32,
+        ipv6: bool,
+    ) -> Vec<Vec<String>> {
+        let mut cmds: Vec<Vec<String>> = Vec::new();
+        let own_uid_str = own_uid.to_string();
+        let loopback = if ipv6 { "::1/128" } else { "127.0.0.0/8" };
+
+        let push = |cmds: &mut Vec<Vec<String>>, args: &[&str]| {
+            cmds.push(args.iter().map(|s| s.to_string()).collect());
+        };
+
+        push(&mut cmds, &["-t", "filter", "-N", QUIC_CHAIN]);
+        push(
+            &mut cmds,
+            &["-t", "filter", "-A", QUIC_CHAIN, "-d", loopback, "-j", "RETURN"],
+        );
+        push(
+            &mut cmds,
+            &[
+                "-t",
+                "filter",
+                "-A",
+                QUIC_CHAIN,
+                "-m",
+                "owner",
+                "--uid-owner",
+                &own_uid_str,
+                "-j",
+                "RETURN",
+            ],
+        );
+
+        match cfg.mode {
+            CaptureMode::Whitelist => {
+                for uid in &cfg.target_uids {
+                    if *uid == own_uid {
+                        continue;
+                    }
+                    let u = uid.to_string();
+                    push(
+                        &mut cmds,
+                        &[
+                            "-t",
+                            "filter",
+                            "-A",
+                            QUIC_CHAIN,
+                            "-p",
+                            "udp",
+                            "--dport",
+                            "443",
+                            "-m",
+                            "owner",
+                            "--uid-owner",
+                            &u,
+                            "-j",
+                            "DROP",
+                        ],
+                    );
+                }
+            }
+            CaptureMode::Blacklist => {
+                for uid in &cfg.target_uids {
+                    let u = uid.to_string();
+                    push(
+                        &mut cmds,
+                        &[
+                            "-t",
+                            "filter",
+                            "-A",
+                            QUIC_CHAIN,
+                            "-m",
+                            "owner",
+                            "--uid-owner",
+                            &u,
+                            "-j",
+                            "RETURN",
+                        ],
+                    );
+                }
+                push(
+                    &mut cmds,
+                    &[
+                        "-t",
+                        "filter",
+                        "-A",
+                        QUIC_CHAIN,
+                        "-p",
+                        "udp",
+                        "--dport",
+                        "443",
+                        "-j",
+                        "DROP",
+                    ],
+                );
+            }
+            CaptureMode::All => {
+                push(
+                    &mut cmds,
+                    &[
+                        "-t",
+                        "filter",
+                        "-A",
+                        QUIC_CHAIN,
+                        "-p",
+                        "udp",
+                        "--dport",
+                        "443",
+                        "-j",
+                        "DROP",
+                    ],
+                );
+            }
+        }
+
+        push(
+            &mut cmds,
+            &["-t", "filter", "-I", "OUTPUT", "1", "-p", "udp", "-j", QUIC_CHAIN],
+        );
+        cmds
+    }
+
+    /// Apply NAT REDIRECT rules (and optional QUIC UDP/443 DROP rules) for both IPv4 and IPv6.
     /// Returns `Ok(true)` if iptables rules were applied, `Ok(false)` if management is disabled.
     pub fn apply(&self, cfg: &CaptureConfig) -> Result<bool> {
         if !self.enabled {
@@ -295,147 +435,99 @@ impl IptablesManager {
         let nat_cmds = self.build_nat_commands(cfg, own_uid);
         for cmd in &nat_cmds {
             let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
-            run_iptables(&refs)?;
+            run_table_cmd("iptables", &refs)?;
+        }
+
+        // Apply IPv6 NAT REDIRECT (non-fatal on kernels without ip6table_nat)
+        let mut ipv6_nat_applied = true;
+        let nat6_cmds = self.build_nat6_commands(cfg, own_uid);
+        for cmd in &nat6_cmds {
+            let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            if let Err(err) = run_table_cmd("ip6tables", &refs) {
+                tracing::warn!("Failed to apply IPv6 NAT rule (non-fatal): {err}");
+                cleanup_table("ip6tables");
+                ipv6_nat_applied = false;
+                break;
+            }
         }
 
         // 2. Optionally block QUIC (UDP/443) so apps fall back to HTTPS over TCP
         if cfg.block_quic {
-            if let Err(err) = self.apply_quic_block(cfg, own_uid) {
-                tracing::warn!("Failed to apply SKYNET_QUIC rules (non-fatal): {err}");
+            if let Err(err) = self.apply_quic_block("iptables", cfg, own_uid, false) {
+                tracing::warn!("Failed to apply IPv4 SKYNET_QUIC rules (non-fatal): {err}");
+            }
+            if let Err(err) = self.apply_quic_block("ip6tables", cfg, own_uid, true) {
+                tracing::warn!("Failed to apply IPv6 SKYNET_QUIC rules (non-fatal): {err}");
             }
         }
 
         tracing::info!(
-            "Applied iptables rules: mode={}, port_mode={}, custom_ports={:?}, uids={:?}, block_quic={}, proxy_port={}",
+            "Applied iptables rules: mode={}, port_mode={}, custom_ports={:?}, uids={:?}, block_quic={}, ipv6_nat={}, proxy_port={}",
             cfg.mode.as_str(),
             cfg.port_mode.as_str(),
             cfg.custom_ports,
             cfg.target_uids,
             cfg.block_quic,
+            ipv6_nat_applied,
             self.proxy_port
         );
         Ok(true)
     }
 
-    fn apply_quic_block(&self, cfg: &CaptureConfig, own_uid: u32) -> Result<()> {
-        run_iptables(&["-t", "filter", "-N", QUIC_CHAIN])?;
-        run_iptables(&["-t", "filter", "-A", QUIC_CHAIN, "-d", "127.0.0.0/8", "-j", "RETURN"])?;
-        run_iptables(&[
-            "-t",
-            "filter",
-            "-A",
-            QUIC_CHAIN,
-            "-m",
-            "owner",
-            "--uid-owner",
-            &own_uid.to_string(),
-            "-j",
-            "RETURN",
-        ])?;
-
-        match cfg.mode {
-            CaptureMode::Whitelist => {
-                for uid in &cfg.target_uids {
-                    if *uid == own_uid {
-                        continue;
-                    }
-                    run_iptables(&[
-                        "-t",
-                        "filter",
-                        "-A",
-                        QUIC_CHAIN,
-                        "-p",
-                        "udp",
-                        "--dport",
-                        "443",
-                        "-m",
-                        "owner",
-                        "--uid-owner",
-                        &uid.to_string(),
-                        "-j",
-                        "DROP",
-                    ])?;
-                }
-            }
-            CaptureMode::Blacklist => {
-                for uid in &cfg.target_uids {
-                    run_iptables(&[
-                        "-t",
-                        "filter",
-                        "-A",
-                        QUIC_CHAIN,
-                        "-m",
-                        "owner",
-                        "--uid-owner",
-                        &uid.to_string(),
-                        "-j",
-                        "RETURN",
-                    ])?;
-                }
-                run_iptables(&[
-                    "-t",
-                    "filter",
-                    "-A",
-                    QUIC_CHAIN,
-                    "-p",
-                    "udp",
-                    "--dport",
-                    "443",
-                    "-j",
-                    "DROP",
-                ])?;
-            }
-            CaptureMode::All => {
-                run_iptables(&[
-                    "-t",
-                    "filter",
-                    "-A",
-                    QUIC_CHAIN,
-                    "-p",
-                    "udp",
-                    "--dport",
-                    "443",
-                    "-j",
-                    "DROP",
-                ])?;
-            }
+    fn apply_quic_block(
+        &self,
+        bin: &str,
+        cfg: &CaptureConfig,
+        own_uid: u32,
+        ipv6: bool,
+    ) -> Result<()> {
+        let cmds = self.build_quic_commands_for_family(cfg, own_uid, ipv6);
+        for cmd in &cmds {
+            let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            run_table_cmd(bin, &refs)?;
         }
-
-        run_iptables(&["-t", "filter", "-I", "OUTPUT", "1", "-p", "udp", "-j", QUIC_CHAIN])?;
         Ok(())
     }
 
-    /// Idempotently remove all SkyNet iptables jumps, flush chains, and delete chains.
+    /// Idempotently remove all SkyNet iptables & ip6tables jumps, flush chains, and delete chains.
     pub fn cleanup(&self) -> Result<bool> {
         if !self.enabled {
             return Ok(false);
         }
 
-        // Remove any jump rules from nat OUTPUT -> SKYNET_OUTPUT
-        for _ in 0..8 {
-            if run_iptables_quiet(&["-t", "nat", "-D", "OUTPUT", "-p", "tcp", "-j", NAT_CHAIN])
-                .is_err()
-            {
-                break;
-            }
-        }
-        let _ = run_iptables_quiet(&["-t", "nat", "-F", NAT_CHAIN]);
-        let _ = run_iptables_quiet(&["-t", "nat", "-X", NAT_CHAIN]);
+        cleanup_table("iptables");
+        cleanup_table("ip6tables");
 
-        // Remove any jump rules from filter OUTPUT -> SKYNET_QUIC
-        for _ in 0..8 {
-            if run_iptables_quiet(&["-t", "filter", "-D", "OUTPUT", "-p", "udp", "-j", QUIC_CHAIN])
-                .is_err()
-            {
-                break;
-            }
-        }
-        let _ = run_iptables_quiet(&["-t", "filter", "-F", QUIC_CHAIN]);
-        let _ = run_iptables_quiet(&["-t", "filter", "-X", QUIC_CHAIN]);
-
-        tracing::info!("Cleaned up SkyNet iptables rules");
+        tracing::info!("Cleaned up SkyNet iptables & ip6tables rules");
         Ok(true)
     }
+}
+
+fn cleanup_table(bin: &str) {
+    // Remove any jump rules from nat OUTPUT -> SKYNET_OUTPUT
+    for _ in 0..8 {
+        if run_table_cmd_quiet(bin, &["-t", "nat", "-D", "OUTPUT", "-p", "tcp", "-j", NAT_CHAIN])
+            .is_err()
+        {
+            break;
+        }
+    }
+    let _ = run_table_cmd_quiet(bin, &["-t", "nat", "-F", NAT_CHAIN]);
+    let _ = run_table_cmd_quiet(bin, &["-t", "nat", "-X", NAT_CHAIN]);
+
+    // Remove any jump rules from filter OUTPUT -> SKYNET_QUIC
+    for _ in 0..8 {
+        if run_table_cmd_quiet(
+            bin,
+            &["-t", "filter", "-D", "OUTPUT", "-p", "udp", "-j", QUIC_CHAIN],
+        )
+        .is_err()
+        {
+            break;
+        }
+    }
+    let _ = run_table_cmd_quiet(bin, &["-t", "filter", "-F", QUIC_CHAIN]);
+    let _ = run_table_cmd_quiet(bin, &["-t", "filter", "-X", QUIC_CHAIN]);
 }
 
 impl Drop for IptablesManager {
@@ -446,26 +538,26 @@ impl Drop for IptablesManager {
     }
 }
 
-fn run_iptables(args: &[&str]) -> Result<()> {
-    let output = Command::new("iptables")
+fn run_table_cmd(bin: &str, args: &[&str]) -> Result<()> {
+    let output = Command::new(bin)
         .arg("-w")
         .args(args)
         .output()
-        .map_err(|e| anyhow::anyhow!("failed to spawn iptables {:?}: {e}", args))?;
+        .map_err(|e| anyhow::anyhow!("failed to spawn {bin} {:?}: {e}", args))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("iptables {:?} failed: {}", args, stderr.trim());
+        anyhow::bail!("{bin} {:?} failed: {}", args, stderr.trim());
     }
     Ok(())
 }
 
-fn run_iptables_quiet(args: &[&str]) -> Result<()> {
-    let output = Command::new("iptables").arg("-w").args(args).output()?;
+fn run_table_cmd_quiet(bin: &str, args: &[&str]) -> Result<()> {
+    let output = Command::new(bin).arg("-w").args(args).output()?;
     if output.status.success() {
         Ok(())
     } else {
-        anyhow::bail!("iptables returned non-zero")
+        anyhow::bail!("{bin} returned non-zero")
     }
 }
 
@@ -550,5 +642,36 @@ mod tests {
             redirects_all[0],
             "-t nat -A SKYNET_OUTPUT -p tcp -j REDIRECT --to-ports 18080"
         );
+    }
+
+    #[test]
+    fn test_ip6tables_nat_and_quic_commands() {
+        let mgr = IptablesManager::new(false, 18080, 18081);
+        let cfg = CaptureConfig {
+            capturing: true,
+            mode: CaptureMode::Whitelist,
+            target_uids: vec![10234],
+            bypass_hosts: vec![],
+            block_quic: true,
+            port_mode: PortMode::Standard,
+            custom_ports: vec![],
+        };
+
+        let nat6: Vec<String> = mgr
+            .build_nat6_commands(&cfg, 0)
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert!(nat6.iter().any(|s| s.contains("-d ::1/128 -j RETURN")));
+        assert!(!nat6.iter().any(|s| s.contains("127.0.0.0/8")));
+        assert!(nat6.iter().any(|s| s.contains("--dport 443 -m owner --uid-owner 10234 -j REDIRECT --to-ports 18080")));
+
+        let quic6: Vec<String> = mgr
+            .build_quic_commands_for_family(&cfg, 0, true)
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert!(quic6.iter().any(|s| s.contains("-d ::1/128 -j RETURN")));
+        assert!(quic6.iter().any(|s| s.contains("-p udp --dport 443 -m owner --uid-owner 10234 -j DROP")));
     }
 }

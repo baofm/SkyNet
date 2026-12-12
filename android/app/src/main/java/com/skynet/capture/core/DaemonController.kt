@@ -136,15 +136,16 @@ class DaemonController(
         }
 
         val cmd = """
-            while iptables -t nat -D OUTPUT -j SKYNET_OUTPUT 2>/dev/null; do :; done
-            iptables -t nat -F SKYNET_OUTPUT 2>/dev/null || true
-            iptables -t nat -X SKYNET_OUTPUT 2>/dev/null || true
-            while iptables -t filter -D OUTPUT -j SKYNET_QUIC 2>/dev/null; do :; done
-            iptables -t filter -F SKYNET_QUIC 2>/dev/null || true
-            iptables -t filter -X SKYNET_QUIC 2>/dev/null || true
-            while ip6tables -t filter -D OUTPUT -j SKYNET_QUIC 2>/dev/null; do :; done
-            ip6tables -t filter -F SKYNET_QUIC 2>/dev/null || true
-            ip6tables -t filter -X SKYNET_QUIC 2>/dev/null || true
+            for BIN in iptables ip6tables; do
+              while ${'$'}BIN -w -t nat -D OUTPUT -p tcp -j SKYNET_OUTPUT 2>/dev/null; do :; done
+              while ${'$'}BIN -w -t nat -D OUTPUT -j SKYNET_OUTPUT 2>/dev/null; do :; done
+              ${'$'}BIN -w -t nat -F SKYNET_OUTPUT 2>/dev/null || true
+              ${'$'}BIN -w -t nat -X SKYNET_OUTPUT 2>/dev/null || true
+              while ${'$'}BIN -w -t filter -D OUTPUT -p udp -j SKYNET_QUIC 2>/dev/null; do :; done
+              while ${'$'}BIN -w -t filter -D OUTPUT -j SKYNET_QUIC 2>/dev/null; do :; done
+              ${'$'}BIN -w -t filter -F SKYNET_QUIC 2>/dev/null || true
+              ${'$'}BIN -w -t filter -X SKYNET_QUIC 2>/dev/null || true
+            done
             echo RESET_OK
         """.trimIndent()
 
