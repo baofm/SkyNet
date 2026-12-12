@@ -369,6 +369,9 @@ fun ToolsScreen(
                 }
             }
 
+            // 3.5 LSPosed Config Card
+            XposedConfigCard(isLsposedActive = state.isLsposedActive)
+
             // 4. Emergency Network Reset Card
             Card(
                 modifier = Modifier.fillMaxWidth(),
