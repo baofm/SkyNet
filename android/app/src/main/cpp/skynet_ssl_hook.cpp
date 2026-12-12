@@ -24,6 +24,7 @@ using FnSslSetCustomVerify = void (*)(void *ssl, int mode, CustomVerifyCb cb);
 using FnCtxSetVerify = void (*)(void *ctx, int mode, VerifyCb cb);
 using FnSslSetVerify = void (*)(void *ssl, int mode, VerifyCb cb);
 using FnGetVerifyResult = long (*)(const void *ssl);
+using FnSslNew = void *(*)(void *ctx);
 using FnDlsym = void *(*)(void *handle, const char *symbol);
 
 // BoringSSL ssl_verify_result_t:
@@ -61,11 +62,38 @@ HookPool<FnCtxSetCustomVerify> g_ctx_custom_pool;
 HookPool<FnSslSetCustomVerify> g_ssl_custom_pool;
 HookPool<FnCtxSetVerify> g_ctx_verify_pool;
 HookPool<FnSslSetVerify> g_ssl_verify_pool;
+HookPool<FnSslNew> g_ssl_new_pool;
 HookPool<CustomVerifyCb> g_custom_cb_pool;
+
+FnSslSetCustomVerify g_ssl_new_set_custom[kMaxSlots]{};
+constexpr int kMaxWrappedCtxs = 64;
+void *g_wrapped_ctxs[kMaxWrappedCtxs]{};
+int g_wrapped_ctx_count = 0;
 
 FnDlsym g_orig_dlsym = nullptr;
 
 std::atomic<int> g_verify_override_logs{0};
+std::atomic<int> g_ssl_new_override_logs{0};
+
+void record_wrapped_ctx(void *ctx) {
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lock(g_hook_mutex);
+    for (int i = 0; i < g_wrapped_ctx_count; ++i) {
+        if (g_wrapped_ctxs[i] == ctx) return;
+    }
+    if (g_wrapped_ctx_count < kMaxWrappedCtxs) {
+        g_wrapped_ctxs[g_wrapped_ctx_count++] = ctx;
+    }
+}
+
+bool is_wrapped_ctx(void *ctx) {
+    if (!ctx) return false;
+    std::lock_guard<std::mutex> lock(g_hook_mutex);
+    for (int i = 0; i < g_wrapped_ctx_count; ++i) {
+        if (g_wrapped_ctxs[i] == ctx) return true;
+    }
+    return false;
+}
 
 template <int Idx>
 int wrapped_custom_verify(void *ssl, uint8_t *out_alert) {
@@ -100,9 +128,27 @@ CustomVerifyCb wrap_custom_verify_cb(CustomVerifyCb cb) {
 
 template <int Idx>
 void proxy_ctx_set_custom_verify(void *ctx, int mode, CustomVerifyCb cb) {
+    record_wrapped_ctx(ctx);
     if (auto fn = g_ctx_custom_pool.orig[Idx]) {
         fn(ctx, mode, wrap_custom_verify_cb(cb));
     }
+}
+
+template <int Idx>
+void *proxy_ssl_new(void *ctx) {
+    FnSslNew orig = g_ssl_new_pool.orig[Idx];
+    if (!orig) return nullptr;
+    void *ssl = orig(ctx);
+    if (ssl && !is_wrapped_ctx(ctx)) {
+        if (auto set_custom = g_ssl_new_set_custom[Idx]) {
+            set_custom(ssl, 0 /* SSL_VERIFY_NONE */, &trust_all_custom_verify);
+            int n = g_ssl_new_override_logs.fetch_add(1, std::memory_order_relaxed);
+            if (n < 5) {
+                LOGI("proxy_ssl_new[%d] applied trust_all_custom_verify for pre-hook SSL_CTX", Idx);
+            }
+        }
+    }
+    return ssl;
 }
 
 template <int Idx>
@@ -142,6 +188,7 @@ DEFINE_PROXY_TABLE(kCtxCustomProxies, FnCtxSetCustomVerify, proxy_ctx_set_custom
 DEFINE_PROXY_TABLE(kSslCustomProxies, FnSslSetCustomVerify, proxy_ssl_set_custom_verify);
 DEFINE_PROXY_TABLE(kCtxVerifyProxies, FnCtxSetVerify, proxy_ctx_set_verify);
 DEFINE_PROXY_TABLE(kSslVerifyProxies, FnSslSetVerify, proxy_ssl_set_verify);
+DEFINE_PROXY_TABLE(kSslNewProxies, FnSslNew, proxy_ssl_new);
 
 void *proxy_dlsym(void *handle, const char *symbol);
 
@@ -154,7 +201,8 @@ bool is_already_our_proxy(void *addr) {
         if (addr == reinterpret_cast<void *>(kCtxCustomProxies[i]) ||
             addr == reinterpret_cast<void *>(kSslCustomProxies[i]) ||
             addr == reinterpret_cast<void *>(kCtxVerifyProxies[i]) ||
-            addr == reinterpret_cast<void *>(kSslVerifyProxies[i])) {
+            addr == reinterpret_cast<void *>(kSslVerifyProxies[i]) ||
+            addr == reinterpret_cast<void *>(kSslNewProxies[i])) {
             return true;
         }
     }
@@ -184,6 +232,26 @@ void *resolve_ssl_replacement_locked(const char *sym_name, void *current_target)
     }
     if (std::strcmp(sym_name, "SSL_get_verify_result") == 0) {
         return reinterpret_cast<void *>(&proxy_get_verify_result);
+    }
+    if (std::strcmp(sym_name, "SSL_new") == 0) {
+        int slot = g_ssl_new_pool.get_or_alloc(reinterpret_cast<FnSslNew>(current_target));
+        if (slot >= 0) {
+            if (!g_ssl_new_set_custom[slot]) {
+                Dl_info info{};
+                if (dladdr(current_target, &info) && info.dli_fname) {
+                    void *handle = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NOW);
+                    if (handle) {
+                        FnDlsym orig_dlsym_fn = g_orig_dlsym ? g_orig_dlsym : &dlsym;
+                        g_ssl_new_set_custom[slot] = reinterpret_cast<FnSslSetCustomVerify>(
+                            orig_dlsym_fn(handle, "SSL_set_custom_verify")
+                        );
+                        dlclose(handle);
+                    }
+                }
+            }
+            return reinterpret_cast<void *>(kSslNewProxies[slot]);
+        }
+        return nullptr;
     }
     return nullptr;
 }

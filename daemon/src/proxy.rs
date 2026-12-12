@@ -26,6 +26,14 @@ use crate::store::{
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn is_cert_rejection_error(err: &std::io::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("CertificateUnknown")
+        || msg.contains("UnknownCA")
+        || msg.contains("BadCertificate")
+        || msg.contains("AccessDenied")
+}
+
 pub struct UpstreamResponse {
     pub status: StatusCode,
     pub headers: Vec<(String, String)>,
@@ -105,9 +113,13 @@ async fn handle_transparent_connection(
     if n >= 5 && peek_buf[0] == 0x16 && peek_buf[1] == 0x03 {
         let sni = extract_sni(&peek_buf[..n]);
         let target_host = sni.unwrap_or_else(|| orig_dst.ip().to_string());
+        let host_key = target_host.to_ascii_lowercase();
         let port = orig_dst.port();
 
-        if !capturing || host_matches_bypass(&target_host, &bypass_hosts) {
+        if !capturing
+            || host_matches_bypass(&target_host, &bypass_hosts)
+            || state.auto_bypass_hosts.contains(&host_key)
+        {
             tracing::debug!("Transparent TLS passthrough -> {target_host}:{port} ({orig_dst})");
             return tcp_passthrough(stream, orig_dst).await;
         }
@@ -117,7 +129,15 @@ async fn handle_transparent_connection(
         let tls_stream = match acceptor.accept(stream).await {
             Ok(s) => s,
             Err(err) => {
-                let err_msg = format!("TLS MITM handshake failed for {target_host}: {err}");
+                let auto_bypassed = is_cert_rejection_error(&err);
+                if auto_bypassed {
+                    state.auto_bypass_hosts.insert(host_key);
+                }
+                let err_msg = if auto_bypassed {
+                    format!("TLS MITM handshake failed for {target_host}: {err} (已自动放行该域名后续连接)")
+                } else {
+                    format!("TLS MITM handshake failed for {target_host}: {err}")
+                };
                 tracing::warn!("{err_msg}");
                 state.store.insert(NewFlow {
                     uid,
@@ -244,8 +264,12 @@ async fn handle_explicit_connect(
     if n >= 5 && peek_buf[0] == 0x16 && peek_buf[1] == 0x03 {
         let sni = extract_sni(&peek_buf[..n]);
         let target_host = sni.unwrap_or_else(|| connect_host.clone());
+        let host_key = target_host.to_ascii_lowercase();
 
-        if !capturing || host_matches_bypass(&target_host, &bypass_hosts) {
+        if !capturing
+            || host_matches_bypass(&target_host, &bypass_hosts)
+            || state.auto_bypass_hosts.contains(&host_key)
+        {
             tracing::debug!("Explicit CONNECT TLS passthrough -> {target_host}:{connect_port}");
             let upstream = TcpStream::connect((connect_host.as_str(), connect_port)).await?;
             let _ = upstream.set_nodelay(true);
@@ -257,10 +281,16 @@ async fn handle_explicit_connect(
 
         let server_cfg = state.ca.server_config_for_host(&target_host)?;
         let acceptor = TlsAcceptor::from(server_cfg);
-        let tls_stream = acceptor
-            .accept(stream)
-            .await
-            .with_context(|| format!("CONNECT MITM handshake failed for {target_host}"))?;
+        let tls_stream = match acceptor.accept(stream).await {
+            Ok(s) => s,
+            Err(err) => {
+                if is_cert_rejection_error(&err) {
+                    state.auto_bypass_hosts.insert(host_key);
+                }
+                return Err(err)
+                    .with_context(|| format!("CONNECT MITM handshake failed for {target_host}"));
+            }
+        };
 
         return serve_mitm_http1(
             tls_stream,

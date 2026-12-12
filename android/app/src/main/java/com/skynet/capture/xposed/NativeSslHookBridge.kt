@@ -77,16 +77,16 @@ object NativeSslHookBridge {
         val thread = Thread({
             try {
                 // Fast scan during app cold-start when libsscronet / libttboringssl load
-                repeat(80) {
-                    Thread.sleep(100)
+                repeat(100) {
+                    Thread.sleep(25)
                     val patched = refreshNow()
                     if (patched > 0 && verbose) {
                         log("Watcher patched $patched new GOT entries")
                     }
                 }
-                // Slower tail scan for lazily initialized plugins/WebViews
-                repeat(24) {
-                    Thread.sleep(500)
+                // Keep a low-frequency daemon scan alive for lazily loaded mini-programs/plugins/WebViews
+                while (true) {
+                    Thread.sleep(2000)
                     val patched = refreshNow()
                     if (patched > 0 && verbose) {
                         log("Watcher tail patched $patched new GOT entries")

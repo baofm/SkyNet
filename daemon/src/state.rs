@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
+use dashmap::DashSet;
 use rustls::{ClientConfig, RootCertStore};
 
 use crate::breakpoint::BreakpointManager;
@@ -20,6 +21,8 @@ pub struct AppState {
     pub rules: RuleManager,
     pub breakpoints: BreakpointManager,
     pub upstream_tls: Arc<ClientConfig>,
+    /// Hosts automatically bypassed for the current capture session after a client-side TLS cert rejection.
+    pub auto_bypass_hosts: DashSet<String>,
 }
 
 impl AppState {
@@ -48,6 +51,7 @@ impl AppState {
             rules: RuleManager::load_or_create(data_dir),
             breakpoints: BreakpointManager::load_or_create(data_dir),
             upstream_tls: Arc::new(tls_cfg),
+            auto_bypass_hosts: DashSet::new(),
         })
     }
 }
