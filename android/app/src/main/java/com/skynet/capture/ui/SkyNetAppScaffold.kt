@@ -256,6 +256,8 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
                     onBypassHostsChange = { viewModel.updateBypassHosts(it) },
                     onBlockQuicChange = { viewModel.setBlockQuic(it) },
                     onToggleFloatingWindow = handleToggleFloatingWindow,
+                    onStartRemoteWeb = { viewModel.startRemoteWeb() },
+                    onStopRemoteWeb = { viewModel.stopRemoteWeb() },
                     onEmergencyResetNetwork = { viewModel.emergencyResetNetworkRules() }
                 )
             }

@@ -202,6 +202,7 @@ data class RewriteRulesResponse(
 
 @Serializable
 data class CreateRewriteRuleRequest(
+    val id: Long? = null,
     val name: String,
     val enabled: Boolean = true,
     @SerialName("url_pattern") val urlPattern: String,
@@ -239,6 +240,7 @@ data class BreakpointRulesResponse(
 
 @Serializable
 data class CreateBreakpointRuleRequest(
+    val id: Long? = null,
     val name: String,
     val enabled: Boolean = true,
     @SerialName("url_pattern") val urlPattern: String,

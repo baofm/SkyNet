@@ -17,6 +17,7 @@ import com.skynet.capture.ui.theme.SkyNetTheme
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private var hasResumedOnce = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -31,6 +32,15 @@ class MainActivity : ComponentActivity() {
             SkyNetTheme {
                 SkyNetAppScaffold(viewModel = viewModel)
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (hasResumedOnce) {
+            viewModel.refreshDaemonHealth(deferSecondary = false)
+        } else {
+            hasResumedOnce = true
         }
     }
 

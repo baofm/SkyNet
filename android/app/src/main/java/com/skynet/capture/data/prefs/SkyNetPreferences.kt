@@ -91,4 +91,12 @@ class SkyNetPreferences(context: Context) {
             val encoded = runCatching { json.encodeToString(value) }.getOrNull() ?: return
             prefs.edit().putString(KEY_FILTER_PRESETS, encoded).apply()
         }
+
+    fun registerChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    fun unregisterChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
 }

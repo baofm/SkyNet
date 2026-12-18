@@ -77,6 +77,8 @@ fun ToolsScreen(
     onBypassHostsChange: (String) -> Unit,
     onBlockQuicChange: (Boolean) -> Unit,
     onToggleFloatingWindow: () -> Unit,
+    onStartRemoteWeb: () -> Unit,
+    onStopRemoteWeb: () -> Unit,
     onEmergencyResetNetwork: () -> Unit
 ) {
     var selectedSection by remember { mutableIntStateOf(0) }
@@ -163,6 +165,8 @@ fun ToolsScreen(
                         onStartDaemon = onStartDaemon,
                         onStopDaemon = onStopDaemon,
                         onToggleFloatingWindow = onToggleFloatingWindow,
+                        onStartRemoteWeb = onStartRemoteWeb,
+                        onStopRemoteWeb = onStopRemoteWeb,
                         onRequestEmergencyReset = { showEmergencyConfirm = true }
                     )
                     1 -> ProxyAndCaSection(
@@ -215,6 +219,8 @@ private fun CoreToolsSection(
     onStartDaemon: () -> Unit,
     onStopDaemon: () -> Unit,
     onToggleFloatingWindow: () -> Unit,
+    onStartRemoteWeb: () -> Unit,
+    onStopRemoteWeb: () -> Unit,
     onRequestEmergencyReset: () -> Unit
 ) {
     SectionCard(title = "运行环境与守护进程") {
@@ -313,6 +319,44 @@ private fun CoreToolsSection(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+    }
+
+    SectionCard(title = "桌面 Web 控制台") {
+        val remote = state.remoteWebStatus
+        Text(
+            text = if (remote.running) {
+                "电脑与手机在同一局域网时，可使用下面任一地址打开控制台。每次启动都会生成新的配对码。"
+            } else {
+                "开启后，电脑可以查看抓包数据并修改抓包、规则和应用配置。"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (remote.running) {
+            remote.addresses.forEach { address ->
+                Text(
+                    text = "http://$address:${remote.port}",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Text(
+                text = "配对码：${remote.pairingCode}",
+                style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
+                fontWeight = FontWeight.Bold
+            )
+            OutlinedButton(
+                onClick = onStopRemoteWeb,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp)
+            ) { Text("停止桌面 Web") }
+        } else {
+            Button(
+                onClick = onStartRemoteWeb,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp)
+            ) { Text("开启桌面 Web") }
+        }
     }
 
     Card(

@@ -1,6 +1,7 @@
 package com.skynet.capture.ui
 
 import android.app.Application
+import android.content.SharedPreferences
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -42,6 +43,8 @@ import com.skynet.capture.data.model.RewriteRule
 import com.skynet.capture.data.prefs.SkyNetPreferences
 import com.skynet.capture.service.CaptureForegroundService
 import com.skynet.capture.service.FloatingWindowService
+import com.skynet.capture.service.RemoteWebService
+import com.skynet.capture.service.RemoteWebStatus
 import com.skynet.capture.xposed.HookStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -107,6 +110,7 @@ data class SkyNetUiState(
 
     // Floating Window
     val isFloatingWindowRunning: Boolean = false,
+    val remoteWebStatus: RemoteWebStatus = RemoteWebStatus(),
 
     // Transient feedback
     val snackbarMessage: String? = null
@@ -119,6 +123,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val daemonController = DaemonController(appContext, apiClient)
     val appInfoCache = AppInfoCache(appContext)
     private val prefs by lazy { SkyNetPreferences(appContext) }
+    private val prefsChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        syncCapturePreferencesFromDisk()
+    }
 
     private val _uiState = MutableStateFlow(
         SkyNetUiState(
@@ -138,8 +145,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Keep constructor and first frame free of blocking disk I/O and su forks.
         observeServiceStopRequests()
         observeFloatingWindowState()
+        observeRemoteWebState()
+        prefs.registerChangeListener(prefsChangeListener)
         loadInitialPreferencesAndEnvironment()
         refreshDaemonHealth(deferSecondary = true)
+    }
+
+    private fun syncCapturePreferencesFromDisk() {
+        _uiState.update {
+            it.copy(
+                showSystemApps = prefs.showSystemApps,
+                captureMode = prefs.captureMode,
+                selectedUids = prefs.targetUids,
+                bypassHostsText = prefs.bypassHosts.joinToString("\n"),
+                blockQuic = prefs.blockQuic,
+                portMode = prefs.portMode,
+                customPortsText = prefs.customPorts,
+                savedFilterPresets = prefs.filterPresets
+            )
+        }
     }
 
     private fun loadInitialPreferencesAndEnvironment() {
@@ -208,6 +232,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun observeRemoteWebState() {
+        viewModelScope.launch {
+            RemoteWebService.status.collect { status ->
+                _uiState.update { it.copy(remoteWebStatus = status) }
+            }
+        }
+        viewModelScope.launch {
+            RemoteWebService.stateChangedEvents.collect {
+                refreshDaemonHealth()
+            }
+        }
+    }
+
+    fun startRemoteWeb() {
+        RemoteWebService.start(appContext)
+        showMessage("桌面 Web 正在启动，请使用通知中的地址和配对码连接")
+    }
+
+    fun stopRemoteWeb() {
+        RemoteWebService.stop(appContext)
+        showMessage("桌面 Web 已停止，现有连接令牌已失效")
+    }
+
     private fun observeServiceStopRequests() {
         viewModelScope.launch {
             CaptureForegroundService.stopRequests.collect {
@@ -256,9 +303,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (h.capturing) {
                     ensurePollingActive()
-                    CaptureForegroundService.start(appContext, h.flowCount)
+                    runCatching { CaptureForegroundService.start(appContext, h.flowCount) }
                 } else {
                     stopPolling()
+                    runCatching { CaptureForegroundService.stop(appContext) }
                     _uiState.update { it.copy(pendingBreakpoints = emptyList()) }
                 }
                 fetchFlowsOnce()
@@ -1089,6 +1137,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        prefs.unregisterChangeListener(prefsChangeListener)
         bypassHotReloadJob?.cancel()
         stopPolling()
         super.onCleared()

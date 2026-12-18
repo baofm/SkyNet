@@ -110,6 +110,9 @@ class DaemonApiClient(
     suspend fun getFlowDetail(id: Long): Result<FlowDetail> =
         executeGet("/api/flows/$id")
 
+    suspend fun clearFlows(): Result<ClearFlowsResponse> =
+        executeDelete("/api/flows")
+
     suspend fun removeFlows(rows: List<FlowRef>): Result<ClearFlowsResponse> =
         executePost("/api/flows/remove", json.encodeToString(rows))
 
@@ -118,6 +121,22 @@ class DaemonApiClient(
             val req = Request.Builder()
                 .url("$baseUrl/api/flows/export/har?redact=$redact")
                 .post(json.encodeToString(rows).toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            client.newCall(req).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException("HTTP ${response.code}: $body")
+                }
+                body
+            }
+        }
+    }
+
+    suspend fun exportAllHar(redact: Boolean): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("$baseUrl/api/flows/export/har?redact=$redact")
+                .get()
                 .build()
             client.newCall(req).execute().use { response ->
                 val body = response.body?.string().orEmpty()
