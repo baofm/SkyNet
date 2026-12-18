@@ -452,9 +452,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val rows = if (fetch) {
                 if (!forceFetch) delay(220)
                 val data = apiClient.getFlowView(plan.terms).getOrElse { err ->
-                    val message = if (err.message?.startsWith("HTTP 404") == true ||
-                        err.message?.startsWith("HTTP 405") == true
-                    ) "请重启后台服务以使用新版筛选" else "加载列表失败，请刷新重试"
+                    val message = when (err.message?.substringBefore(':')) {
+                        "HTTP 404", "HTTP 405" -> "请重启后台服务以使用新版筛选"
+                        "HTTP 400" -> err.message.orEmpty().substringAfter(": ")
+                        else -> "加载列表失败，请刷新重试"
+                    }
                     _uiState.update {
                         it.copy(flows = emptyList(), isSearchingContent = false, filterSyntaxWarning = message)
                     }

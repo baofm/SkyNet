@@ -50,6 +50,8 @@ pub struct FlowSummary {
     pub ws_frame_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub matches: Vec<usize>,
+    pub request_type: Option<String>,
+    pub response_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,6 +111,8 @@ impl FlowDetail {
             matched_rule: self.matched_rule.clone(),
             ws_frame_count: self.ws_frames.len(),
             matches: Vec::new(),
+            request_type: find_header(&self.req_headers, "content-type").map(str::to_owned),
+            response_type: find_header(&self.res_headers, "content-type").map(str::to_owned),
         }
     }
 }
@@ -139,26 +143,47 @@ pub enum ContentField {
 pub struct ContentTerm {
     field: ContentField,
     pattern: String,
+    #[serde(default)]
+    regex: bool,
 }
 
 impl ContentTerm {
-    fn matches(&self, f: &FlowDetail) -> bool {
+    fn compile(self) -> Result<(ContentField, regex::Regex), String> {
         use ContentField::*;
-        let q = &self.pattern;
-        match self.field {
+        let body = matches!(self.field, Body | RequestBody | ResponseBody);
+        let pattern = if self.regex { self.pattern } else { regex::escape(&self.pattern) };
+        let re = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(true)
+            .multi_line(!body)
+            .dot_matches_new_line(body)
+            .size_limit(1024 * 1024)
+            .dfa_size_limit(512 * 1024)
+            .build()
+            .map_err(|_| "正文或标头正则无效或过于复杂，不支持环视和反向引用".to_string())?;
+        Ok((self.field, re))
+    }
+}
+
+impl ContentField {
+    fn matches(&self, re: &regex::Regex, f: &FlowDetail) -> bool {
+        use ContentField::*;
+        let headers = |items: &[(String, String)]| {
+            items.iter().any(|(name, value)| re.is_match(&format!("{name}: {value}")))
+        };
+        match self {
             Body | RequestBody | ResponseBody => {
-                let req = !matches!(self.field, ResponseBody);
-                let res = !matches!(self.field, RequestBody);
-                (req && contains_ignore_case(&f.req_body_text, q))
-                    || (res && contains_ignore_case(&f.res_body_text, q))
+                let req = !matches!(self, ResponseBody);
+                let res = !matches!(self, RequestBody);
+                (req && re.is_match(&f.req_body_text))
+                    || (res && f.status > 0 && re.is_match(&f.res_body_text))
                     || f.ws_frames.iter().any(|frame| {
                         ((req && frame.direction == "send") || (res && frame.direction == "recv"))
-                            && contains_ignore_case(&frame.payload_text, q)
+                            && re.is_match(&frame.payload_text)
                     })
             }
-            Header => headers_contain(&f.req_headers, q) || headers_contain(&f.res_headers, q),
-            RequestHeader => headers_contain(&f.req_headers, q),
-            ResponseHeader => headers_contain(&f.res_headers, q),
+            Header => headers(&f.req_headers) || headers(&f.res_headers),
+            RequestHeader => headers(&f.req_headers),
+            ResponseHeader => headers(&f.res_headers),
         }
     }
 }
@@ -345,18 +370,16 @@ impl FlowStore {
 
     // Return every retained summary from one snapshot. Android evaluates the full
     // expression, so even a row with no matching content terms may be selected.
-    pub fn view(&self, mut terms: Vec<ContentTerm>) -> Result<Vec<FlowSummary>, String> {
+    pub fn view(&self, terms: Vec<ContentTerm>) -> Result<Vec<FlowSummary>, String> {
         if terms.len() > 32 || terms.iter().any(|t| t.pattern.is_empty() || t.pattern.len() > 4096) {
             return Err("最多 32 个内容条件，每项须为 1 至 4096 字节".into());
         }
-        for term in &mut terms {
-            term.pattern = term.pattern.to_lowercase();
-        }
+        let terms = terms.into_iter().map(ContentTerm::compile).collect::<Result<Vec<_>, _>>()?;
         let guard = self.flows.read().unwrap();
         Ok(guard.iter().rev().map(|f| {
             let mut row = f.summary();
-            for (index, term) in terms.iter().enumerate() {
-                if term.matches(f) {
+            for (index, (field, re)) in terms.iter().enumerate() {
+                if field.matches(re, f) {
                     row.matches.push(index);
                 }
             }
@@ -1120,6 +1143,17 @@ mod tests {
         assert_eq!(rows[0].matches, vec![1, 4]);
         assert_eq!(rows[1].matches, vec![0, 2]);
         assert_eq!(store.view(vec![]).unwrap().len(), 2);
+
+        let regex_terms = serde_json::from_str(r#"[
+            {"field":"body","pattern":"ipho.*16","regex":true},
+            {"field":"body","pattern":"ipho.*16"},
+            {"field":"response_header","pattern":"^x-trace-id: trace-[a-z]+","regex":true}
+        ]"#).unwrap();
+        let results = store.view(regex_terms).unwrap();
+        assert_eq!(results[1].matches, vec![0, 2]);
+        assert_eq!(results[1].request_type.as_deref(), Some("application/json"));
+        let invalid = serde_json::from_str(r#"[{"field":"header","pattern":"[","regex":true}]"#).unwrap();
+        assert!(store.view(invalid).is_err());
 
         let full = FlowStore::new(MAX_FLOWS);
         let mut sample = store.get(ws_id).unwrap();

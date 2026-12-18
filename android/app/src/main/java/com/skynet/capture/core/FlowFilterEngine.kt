@@ -167,22 +167,7 @@ data class FilterExecutionResult(
     val syntaxWarning: String? = null
 )
 
-/**
- * Combined Charles + mitmproxy style flow filter engine.
- *
- * Supported query syntax (can be combined with `&`/space (AND), `|` (OR), `!`/`-` (NOT), `(...)`):
- * - Plain keywords: matches URL, host, path, content-type, app name or package name
- * - mitmproxy filters:
- *   `~u <pattern>` URL, `~d <pattern>` domain/host, `~m <pattern>` method,
- *   `~c <200|4xx|400-499>` status code, `~t <pattern>` content-type,
- *   `~e` errors, `~a` static assets (e.g. `!~a` hides assets),
- *   `~w` / `~ws` WebSocket, `~rw` rewritten/mocked,
- *   `~s >10k` response size, `~dur >500` duration ms, `~p 443` port, `~app <name>` app/pkg/uid
- * - Charles / DevTools key:value filters:
- *   `host:`, `domain:`, `url:`, `path:`, `method:`, `status:`, `code:`,
- *   `type:`, `mime:`, `app:`, `port:`, `size:`, `dur:`, `is:error`, `is:asset`, `is:ws`, `is:rw`
- * - Quick negation: `-cdn.example.com`, `-host:ads`, `!~a`
- */
+/** Display filters use mitmproxy expressions, plus explicit app, duration and size filters. */
 object FlowFilterEngine {
 
     val BUILT_IN_PRESETS: List<FilterPreset> = listOf(
@@ -227,19 +212,22 @@ object FlowFilterEngine {
     )
 
     val SYNTAX_HELP_ITEMS: List<SyntaxHelpItem> = listOf(
-        SyntaxHelpItem("~b <关键字>", "搜索请求体 / 响应体 / WS 帧正文", "~b "),
-        SyntaxHelpItem("~bq <关键字>", "仅搜索请求体 (Request Body)", "~bq "),
-        SyntaxHelpItem("~bs <关键字>", "仅搜索响应体 (Response Body)", "~bs "),
-        SyntaxHelpItem("~h <关键字>", "搜索请求头 / 响应头 (~hq 请求头 / ~hs 响应头)", "~h "),
-        SyntaxHelpItem("!~a", "隐藏静态资源（图片/JS/CSS/字体/音视频）", "!~a"),
-        SyntaxHelpItem("~d <域名>", "按域名/Host 过滤（支持 * 通配符和正则）", "~d api"),
-        SyntaxHelpItem("~u <路径>", "按完整 URL 匹配", "~u /v1/"),
-        SyntaxHelpItem("~m <方法>", "按请求方法匹配（如 GET|POST）", "~m POST"),
-        SyntaxHelpItem("~c <状态码>", "按状态码或区间匹配（200 / 4xx / 400-599）", "~c 4xx | ~c 5xx"),
-        SyntaxHelpItem("~t <类型>", "按 Content-Type 过滤（json/html/image）", "~t json"),
-        SyntaxHelpItem("~e / ~w / ~rw", "错误请求 / WebSocket / 命中重写规则", "~e"),
+        SyntaxHelpItem("~q / ~s", "尚无响应 / 已有响应", "~q"),
+        SyntaxHelpItem("~e", "记录到错误", "~e"),
+        SyntaxHelpItem("~http / ~websocket", "HTTP 请求 / WebSocket 会话", "~websocket"),
+        SyntaxHelpItem("~b / ~bq / ~bs", "全部正文 / 请求体 / 响应体，含对应方向的 WS 消息", "~b "),
+        SyntaxHelpItem("~h / ~hq / ~hs", "全部标头 / 请求头 / 响应头", "~hq \"^content-type: .*json\""),
+        SyntaxHelpItem("!~a", "隐藏图片、JS、CSS 和字体", "!~a"),
+        SyntaxHelpItem("~d <域名>", "域名正则，通配符可用 host:*.example.org", "~d api"),
+        SyntaxHelpItem("~u <地址>", "在完整 URL 中匹配", "~u /v1/"),
+        SyntaxHelpItem("~m <方法>", "匹配请求方法", "~m POST"),
+        SyntaxHelpItem("~c <状态码>", "支持单值、分组和区间", "(~c 4xx | ~c 5xx)"),
+        SyntaxHelpItem("~t / ~tq / ~ts", "全部 / 请求 / 响应的 Content-Type", "~t json"),
+        SyntaxHelpItem("~dst <地址>", "目标主机和端口", "~dst :443$"),
+        SyntaxHelpItem("~meta <内容>", "本地元数据，例如 uid、rewritten", "~meta \"^uid: \""),
+        SyntaxHelpItem("~rw", "命中重写规则", "~rw"),
         SyntaxHelpItem("~dur >500", "按耗时过滤（支持 > >= < <=）", "~dur >500"),
-        SyntaxHelpItem("~s >50k", "按响应大小过滤（支持 b/k/m 单位）", "~s >50k"),
+        SyntaxHelpItem("~size >50k", "按响应大小过滤（支持 b/k/m 单位）", "~size >50k"),
         SyntaxHelpItem("~app <名称>", "按应用名 / 包名 / UID 过滤", "~app "),
         SyntaxHelpItem("-关键词", "快速排除（搜索风格）", "-log -metrics"),
         SyntaxHelpItem("组合逻辑", "空格/& 表示且，| 表示或，! 表示非，支持 ()", "(~m POST | ~m PUT) & !~a")
@@ -249,22 +237,25 @@ object FlowFilterEngine {
     private class ContentTerms {
         val terms = mutableListOf<ContentTerm>()
 
-        fun node(field: String, pattern: String): FilterNode {
-            val term = ContentTerm(field, pattern)
+        fun node(field: String, pattern: String, regex: Boolean = false): FilterNode {
+            require(pattern.isNotBlank()) { "请输入搜索内容" }
+            if (regex) require(runCatching { Regex(pattern) }.isSuccess) { "正文或标头正则无效" }
+            val term = ContentTerm(field, pattern, regex)
             val index = terms.indexOf(term).takeIf { it >= 0 } ?: terms.size.also { terms.add(term) }
             return FilterNode { flow, _ -> index in flow.matches }
         }
     }
 
-    private val STATIC_EXTENSIONS = setOf(
-        "js", "mjs", "cjs", "css", "map",
-        "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "avif", "heic",
-        "woff", "woff2", "ttf", "otf", "eot",
-        "mp4", "m4v", "webm", "mov", "avi", "m3u8", "ts",
-        "mp3", "wav", "ogg", "aac", "flac", "m4a"
-    )
+    fun prepare(state: CaptureFilterState): FilterPlan = try {
+        compilePlan(state)
+    } catch (e: IllegalArgumentException) {
+        FilterPlan(emptyList()) { _, _ ->
+            FilterExecutionResult(emptyList(), e.message ?: "筛选表达式无效")
+        }
+    }
 
-    fun prepare(state: CaptureFilterState): FilterPlan {
+    private fun compilePlan(state: CaptureFilterState): FilterPlan {
+        require(state.query.length <= 4096) { "筛选表达式过长" }
         val content = ContentTerms()
         val parsed = parseQuery(state.query, state.useRegex, content)
         val required = listOf(
@@ -273,8 +264,9 @@ object FlowFilterEngine {
             "response_body" to state.resBodyQuery,
             "header" to state.headerQuery
         ).mapNotNull { (field, value) ->
-            value.trim().takeIf { it.isNotEmpty() }?.let { content.node(field, it) }
+            value.trim().takeIf { it.isNotEmpty() }?.let { content.node(field, it, state.useRegex) }
         }
+        require(content.terms.size <= 32) { "最多支持 32 个正文或标头条件" }
         return FilterPlan(content.terms) { flows, lookup ->
             filterFlows(flows, state, parsed, required, lookup)
         }
@@ -283,7 +275,7 @@ object FlowFilterEngine {
     private fun filterFlows(
         flows: List<FlowSummary>,
         state: CaptureFilterState,
-        parsedQuery: ParsedQuery,
+        parsedQuery: FilterNode,
         required: List<FilterNode>,
         appLookup: (Int) -> AppDisplayInfo
     ): FilterExecutionResult {
@@ -311,17 +303,14 @@ object FlowFilterEngine {
         for (flow in flows) {
             val baseMatch = matchesStructured(flow, state, focusMatchers, excludeMatchers) &&
                 required.all { it.matches(flow, resolveApp) } &&
-                parsedQuery.node.matches(flow, resolveApp)
+                parsedQuery.matches(flow, resolveApp)
             val finalMatch = if (state.invertMatch) !baseMatch else baseMatch
             if (finalMatch) {
                 matched.add(flow)
             }
         }
 
-        return FilterExecutionResult(
-            flows = matched,
-            syntaxWarning = parsedQuery.warning
-        )
+        return FilterExecutionResult(matched)
     }
 
     private fun matchesStructured(
@@ -382,28 +371,17 @@ object FlowFilterEngine {
             flow.scheme.equals("wss", ignoreCase = true)
     }
 
+    private fun isHttp(flow: FlowSummary): Boolean =
+        flow.protocol.startsWith("HTTP", ignoreCase = true) || isWebSocket(flow) ||
+            flow.protocol.uppercase() in setOf("H2", "H3", "SSE")
+
     fun isStaticAsset(flow: FlowSummary): Boolean {
-        if (isWebSocket(flow)) return false
-        val ct = flow.contentType.lowercase()
-        if (ct.startsWith("image/") ||
-            ct.startsWith("audio/") ||
-            ct.startsWith("video/") ||
-            ct.startsWith("font/") ||
-            ct.contains("javascript") ||
-            ct.contains("ecmascript") ||
-            ct.contains("text/css") ||
-            ct.contains("font-woff")
-        ) {
-            return true
-        }
-        val cleanPath = flow.path.substringBefore('?').substringBefore('#')
-        val lastSeg = cleanPath.substringAfterLast('/')
-        val dot = lastSeg.lastIndexOf('.')
-        if (dot in 1 until lastSeg.length - 1) {
-            val ext = lastSeg.substring(dot + 1).lowercase()
-            if (ext in STATIC_EXTENSIONS) return true
-        }
-        return false
+        if (flow.status == 0 || !isHttp(flow)) return false
+        val type = (flow.responseType ?: flow.contentType).lowercase()
+        return type.startsWith("image/") || type.startsWith("font/") ||
+            type.startsWith("application/font") || type.startsWith("text/css") ||
+            type.startsWith("text/javascript") || type.startsWith("application/javascript") ||
+            type.startsWith("application/x-javascript")
     }
 
     fun classifyContentCategory(flow: FlowSummary): ContentCategory {
@@ -452,11 +430,6 @@ object FlowFilterEngine {
 
     private val MATCH_ALL = FilterNode { _, _ -> true }
 
-    private data class ParsedQuery(
-        val node: FilterNode,
-        val warning: String? = null
-    )
-
     private sealed class Token {
         data object LParen : Token()
         data object RParen : Token()
@@ -466,30 +439,18 @@ object FlowFilterEngine {
         data class Word(val text: String, val quoted: Boolean = false) : Token()
     }
 
-    private fun parseQuery(rawQuery: String, forceRegexMode: Boolean, content: ContentTerms): ParsedQuery {
+    private fun parseQuery(rawQuery: String, forceRegexMode: Boolean, content: ContentTerms): FilterNode {
         val trimmed = rawQuery.trim()
-        if (trimmed.isEmpty()) return ParsedQuery(MATCH_ALL)
+        if (trimmed.isEmpty()) return MATCH_ALL
 
         if (forceRegexMode && !looksLikeExpressionQuery(trimmed)) {
             val (matcher, err) = compilePattern(trimmed, forceRegex = true)
-            return ParsedQuery(
-                node = FilterNode { flow, resolveApp ->
-                    matchesGeneral(flow, matcher, resolveApp)
-                },
-                warning = err
-            )
+            require(err == null) { "正则表达式无效" }
+            return FilterNode { flow, _ -> matcher.matches(flow.url) }
         }
-
         val tokens = tokenize(trimmed)
-        if (tokens.isEmpty()) return ParsedQuery(MATCH_ALL)
-
-        val warnings = ArrayList<String>()
-        val parser = ExprParser(tokens, forceRegexMode, warnings, content)
-        val node = parser.parseOr()
-        return ParsedQuery(
-            node = node,
-            warning = warnings.firstOrNull()
-        )
+        require(tokens.size <= 256) { "筛选条件过多" }
+        return ExprParser(tokens, forceRegexMode, content).parse()
     }
 
     private fun looksLikeExpressionQuery(q: String): Boolean {
@@ -555,7 +516,8 @@ object FlowFilterEngine {
                         sb.append(input[i])
                         i++
                     }
-                    if (i < len && input[i] == quote) i++
+                    require(i < len) { "引号未闭合" }
+                    i++
                     result.add(Token.Word(sb.toString(), quoted = true))
                 }
                 else -> {
@@ -581,7 +543,8 @@ object FlowFilterEngine {
                                 sb.append(input[i])
                                 i++
                             }
-                            if (i < len && input[i] == quote) i++
+                            require(i < len) { "引号未闭合" }
+                            i++
                             continue
                         }
                         sb.append(ch)
@@ -603,7 +566,6 @@ object FlowFilterEngine {
     private class ExprParser(
         private val tokens: List<Token>,
         private val forceRegexMode: Boolean,
-        private val warnings: MutableList<String>,
         private val content: ContentTerms
     ) {
         private var pos = 0
@@ -611,7 +573,22 @@ object FlowFilterEngine {
         private fun peek(): Token? = tokens.getOrNull(pos)
         private fun next(): Token? = tokens.getOrNull(pos++)
 
-        fun parseOr(): FilterNode {
+        fun parse(): FilterNode {
+            val result = parseSequence()
+            require(peek() == null) { "多余的右括号" }
+            return result
+        }
+
+        // mitmproxy joins adjacent complete expressions after explicit operators.
+        private fun parseSequence(): FilterNode {
+            val nodes = mutableListOf(parseOr())
+            while (peek() is Token.Word || peek() is Token.Not || peek() is Token.LParen) {
+                nodes.add(parseOr())
+            }
+            return nodes.singleOrNull() ?: FilterNode { f, app -> nodes.all { it.matches(f, app) } }
+        }
+
+        private fun parseOr(): FilterNode {
             var left = parseAnd()
             while (peek() is Token.Or) {
                 next()
@@ -624,21 +601,11 @@ object FlowFilterEngine {
 
         private fun parseAnd(): FilterNode {
             var left = parseUnary()
-            while (true) {
-                val p = peek()
-                if (p is Token.And) {
-                    next()
-                    val right = parseUnary()
-                    val l = left
-                    left = FilterNode { flow, app -> l.matches(flow, app) && right.matches(flow, app) }
-                } else if (p is Token.Word || p is Token.Not || p is Token.LParen) {
-                    // Implicit AND between adjacent terms (mitmproxy / Charles style)
-                    val right = parseUnary()
-                    val l = left
-                    left = FilterNode { flow, app -> l.matches(flow, app) && right.matches(flow, app) }
-                } else {
-                    break
-                }
+            while (peek() is Token.And) {
+                next()
+                val right = parseUnary()
+                val l = left
+                left = FilterNode { flow, app -> l.matches(flow, app) && right.matches(flow, app) }
             }
             return left
         }
@@ -653,48 +620,30 @@ object FlowFilterEngine {
         }
 
         private fun parsePrimary(): FilterNode {
-            val tok = peek() ?: return MATCH_ALL
-            return when (tok) {
+            return when (val tok = next()) {
                 is Token.LParen -> {
-                    next()
-                    val inner = parseOr()
-                    if (peek() is Token.RParen) {
-                        next()
-                    } else {
-                        warnings.add("括号未闭合，已按前缀匹配")
-                    }
+                    val inner = parseSequence()
+                    require(next() is Token.RParen) { "括号未闭合" }
                     inner
                 }
-                is Token.RParen -> {
-                    next()
-                    MATCH_ALL
-                }
-                is Token.Word -> {
-                    next()
-                    parseWordTerm(tok)
-                }
-                else -> {
-                    next()
-                    MATCH_ALL
-                }
+                is Token.Word -> parseWordTerm(tok)
+                else -> throw IllegalArgumentException("缺少筛选条件，请检查运算符和括号")
             }
         }
 
-        private fun consumeArg(): String? {
-            val t = peek()
-            return if (t is Token.Word) {
-                next()
-                t.text
-            } else {
-                null
-            }
+        private fun consumeArg(): String {
+            val op = (tokens.getOrNull(pos - 1) as? Token.Word)?.text.orEmpty()
+            val word = next() as? Token.Word
+            require(word != null && word.text.isNotBlank() &&
+                (word.quoted || !word.text.startsWith("~"))) { "$op 缺少参数" }
+            return word.text
         }
 
         private fun parseWordTerm(tok: Token.Word): FilterNode {
             val raw = tok.text
             if (tok.quoted) {
-                val matcher = compileSafe(raw, forceRegex = forceRegexMode)
-                return FilterNode { flow, app -> matchesGeneral(flow, matcher, app) }
+                val matcher = compileSafe(raw, forceRegex = true)
+                return FilterNode { flow, _ -> matcher.matches(flow.url) }
             }
 
             // Charles / search style "-term" negation
@@ -717,13 +666,13 @@ object FlowFilterEngine {
                 if (kvNode != null) return kvNode
             }
 
-            val matcher = compileSafe(raw, forceRegex = forceRegexMode)
-            return FilterNode { flow, app -> matchesGeneral(flow, matcher, app) }
+            val matcher = compileSafe(raw, forceRegex = true)
+            return FilterNode { flow, _ -> matcher.matches(flow.url) }
         }
 
         private fun contentArg(field: String): FilterNode {
-            val arg = consumeArg() ?: return MATCH_ALL
-            return content.node(field, arg)
+            val arg = consumeArg()
+            return content.node(field, arg, regex = true)
         }
 
         private fun parseMitmFilter(op: String): FilterNode {
@@ -736,48 +685,74 @@ object FlowFilterEngine {
                 "~hq", "~reqheader" -> contentArg("request_header")
                 "~hs", "~resheader" -> contentArg("response_header")
                 "~all" -> MATCH_ALL
-                "~e", "~err" -> FilterNode { flow, _ -> !flow.error.isNullOrBlank() || flow.status == 0 }
+                "~e", "~err" -> FilterNode { flow, _ -> !flow.error.isNullOrBlank() }
                 "~a", "~asset" -> FilterNode { flow, _ -> isStaticAsset(flow) }
-                "~w", "~ws" -> FilterNode { flow, _ -> isWebSocket(flow) }
+                "~w", "~ws", "~websocket" -> FilterNode { flow, _ -> isWebSocket(flow) }
+                "~http" -> FilterNode { f, _ -> isHttp(f) }
+                "~tcp", "~udp", "~dns" -> FilterNode { f, _ ->
+                    f.protocol.equals(lower.drop(1), ignoreCase = true)
+                }
+                "~q" -> FilterNode { f, _ -> (isHttp(f) || f.protocol == "DNS") && f.status == 0 }
+                "~s" -> {
+                    val size = peek() as? Token.Word
+                    if (size != null && !size.quoted && legacySize.matches(size.text)) {
+                        buildSizeMatcher(consumeArg())
+                    } else FilterNode { f, _ -> (isHttp(f) || f.protocol == "DNS") && f.status > 0 }
+                }
+                "~dst" -> {
+                    val m = compileSafe(consumeArg(), true)
+                    FilterNode { f, _ -> m.matches(f.host + ":" + f.port) }
+                }
+                "~meta" -> {
+                    val m = compileSafe(consumeArg(), true)
+                    FilterNode { f, _ -> m.matches("uid: " + f.uid) ||
+                        m.matches("rewritten: " + f.rewritten) ||
+                        (f.matchedRule != null && m.matches("matched_rule: " + f.matchedRule)) }
+                }
+                "~src", "~replay", "~replayq", "~replays" ->
+                    throw IllegalArgumentException("当前记录未保存 $op 所需的信息")
                 "~rw", "~mock" -> FilterNode { flow, _ -> flow.rewritten }
                 "~u", "~url" -> {
-                    val arg = consumeArg() ?: return MATCH_ALL
-                    val m = compileSafe(arg, forceRegex = forceRegexMode)
-                    FilterNode { flow, _ -> m.matches(flow.url) || m.matches(flow.path) }
+                    val arg = consumeArg()
+                    val m = compileSafe(arg, forceRegex = true)
+                    FilterNode { flow, _ -> m.matches(flow.url) }
                 }
                 "~d", "~domain", "~host" -> {
-                    val arg = consumeArg() ?: return MATCH_ALL
-                    val m = compileHostPattern(arg)
+                    val arg = consumeArg()
+                    val m = compileSafe(arg, forceRegex = true)
                     FilterNode { flow, _ -> m.matches(flow.host) }
                 }
                 "~m", "~method" -> {
-                    val arg = consumeArg() ?: return MATCH_ALL
+                    val arg = consumeArg()
                     val m = compileSafe(arg, forceRegex = true)
                     FilterNode { flow, _ -> m.matches(flow.method) }
                 }
                 "~c", "~code" -> {
-                    val arg = consumeArg() ?: return MATCH_ALL
+                    val arg = consumeArg()
                     buildStatusMatcher(arg)
                 }
-                "~t", "~type" -> {
-                    val arg = consumeArg() ?: return MATCH_ALL
-                    val m = compileSafe(arg, forceRegex = forceRegexMode)
-                    FilterNode { flow, _ -> m.matches(flow.contentType) }
+                "~t", "~type", "~tq", "~ts" -> {
+                    val m = compileSafe(consumeArg(), true)
+                    FilterNode { f, _ ->
+                        val res = f.responseType ?: f.contentType.takeIf { it.isNotEmpty() }
+                        (lower != "~ts" && f.requestType?.let(m::matches) == true) ||
+                            (lower != "~tq" && f.status > 0 && res?.let(m::matches) == true)
+                    }
                 }
                 "~p", "~port" -> {
-                    val arg = consumeArg() ?: return MATCH_ALL
+                    val arg = consumeArg()
                     buildNumberMatcher(arg) { it.port.toLong() }
                 }
-                "~s", "~size" -> {
-                    val arg = consumeArg() ?: return MATCH_ALL
+                "~size" -> {
+                    val arg = consumeArg()
                     buildSizeMatcher(arg)
                 }
                 "~dur", "~time" -> {
-                    val arg = consumeArg() ?: return MATCH_ALL
+                    val arg = consumeArg()
                     buildDurationMatcher(arg)
                 }
                 "~app" -> {
-                    val arg = consumeArg() ?: return MATCH_ALL
+                    val arg = consumeArg()
                     val m = compileSafe(arg, forceRegex = forceRegexMode)
                     FilterNode { flow, resolveApp ->
                         val info = resolveApp(flow.uid)
@@ -785,11 +760,7 @@ object FlowFilterEngine {
                             (info != null && (m.matches(info.appName) || m.matches(info.packageName)))
                     }
                 }
-                else -> {
-                    // Fallback: treat unknown ~token as plain text
-                    val m = compileSafe(op, forceRegex = forceRegexMode)
-                    FilterNode { flow, app -> matchesGeneral(flow, m, app) }
-                }
+                else -> throw IllegalArgumentException("未知筛选条件 $op")
             }
         }
 
@@ -857,7 +828,7 @@ object FlowFilterEngine {
 
         private fun compileSafe(pattern: String, forceRegex: Boolean): StringMatcher {
             val (matcher, warn) = compilePattern(pattern, forceRegex)
-            if (warn != null) warnings.add(warn)
+            require(warn == null) { "正则表达式无效，请检查括号和转义" }
             return matcher
         }
 
@@ -872,6 +843,7 @@ object FlowFilterEngine {
                 val start = cleaned.substring(0, dash).toIntOrNull()
                 val end = cleaned.substring(dash + 1).toIntOrNull()
                 if (start != null && end != null) {
+                    require(start <= end) { "状态码区间起点不能大于终点" }
                     return FilterNode { flow, _ -> flow.status in start..end }
                 }
             }
@@ -879,9 +851,11 @@ object FlowFilterEngine {
             if (cleaned.startsWith(">") || cleaned.startsWith("<")) {
                 return buildNumberMatcher(cleaned) { it.status.toLong() }
             }
+            require(cleaned.any { it.isDigit() }) { "状态码应为数字、分组或区间" }
             // Exact or regex (e.g. 200 or 40[134])
             val exact = cleaned.toIntOrNull()
             if (exact != null) {
+                require(exact in 100..599) { "请输入 100 至 599 的状态码" }
                 return FilterNode { flow, _ -> flow.status == exact }
             }
             val m = compileSafe(cleaned, forceRegex = true)
@@ -890,7 +864,7 @@ object FlowFilterEngine {
 
         private fun buildNumberMatcher(expr: String, extractor: (FlowSummary) -> Long): FilterNode {
             val (op, numStr) = splitComparison(expr)
-            val target = numStr.toLongOrNull() ?: return MATCH_ALL
+            val target = numStr.toLongOrNull() ?: throw IllegalArgumentException("请输入有效数字")
             return FilterNode { flow, _ -> compareLong(extractor(flow), op, target) }
         }
 
@@ -901,7 +875,7 @@ object FlowFilterEngine {
                 lower.endsWith("ms") -> lower.removeSuffix("ms").toDoubleOrNull()?.toLong()
                 lower.endsWith("s") -> lower.removeSuffix("s").toDoubleOrNull()?.times(1000.0)?.toLong()
                 else -> lower.toDoubleOrNull()?.toLong()
-            } ?: return MATCH_ALL
+            } ?: throw IllegalArgumentException("数值或单位无效")
             return FilterNode { flow, _ -> compareLong(flow.durationMs, op, ms) }
         }
 
@@ -915,7 +889,7 @@ object FlowFilterEngine {
                 lower.endsWith("k") -> lower.removeSuffix("k").toDoubleOrNull()?.times(1024.0)?.toLong()
                 lower.endsWith("b") -> lower.removeSuffix("b").toDoubleOrNull()?.toLong()
                 else -> lower.toDoubleOrNull()?.toLong()
-            } ?: return MATCH_ALL
+            } ?: throw IllegalArgumentException("数值或单位无效")
             return FilterNode { flow, _ -> compareLong(flow.resSize, op, bytes) }
         }
 
@@ -947,21 +921,7 @@ object FlowFilterEngine {
         fun matches(target: String): Boolean
     }
 
-    private fun matchesGeneral(
-        flow: FlowSummary,
-        matcher: StringMatcher,
-        resolveApp: (Int) -> AppDisplayInfo?
-    ): Boolean {
-        if (matcher.matches(flow.url) ||
-            matcher.matches(flow.host) ||
-            matcher.matches(flow.path) ||
-            matcher.matches(flow.contentType)
-        ) {
-            return true
-        }
-        val app = resolveApp(flow.uid) ?: return false
-        return matcher.matches(app.appName) || matcher.matches(app.packageName)
-    }
+    private val legacySize = Regex("""[<>=]=?[0-9]+(?:[.][0-9]+)?[kKmM]?[bB]?""")
 
     private fun compileHostPattern(pattern: String): StringMatcher {
         val trimmed = pattern.trim()
@@ -995,7 +955,7 @@ object FlowFilterEngine {
                 StringMatcher { target -> regex.containsMatchIn(target) } to null
             } catch (_: Exception) {
                 val needle = pattern.lowercase()
-                StringMatcher { target -> target.lowercase().contains(needle) } to "正则语法未完成，已按关键词匹配"
+                StringMatcher { target -> target.lowercase().contains(needle) } to "正则表达式无效"
             }
         }
         val needle = pattern.lowercase()

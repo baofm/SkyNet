@@ -32,6 +32,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
@@ -72,6 +74,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -129,6 +135,15 @@ fun CaptureScreen(
 ) {
     val context = LocalContext.current
     val filter = state.filterState
+    val focusManager = LocalFocusManager.current
+    val searchFocus = remember { FocusRequester() }
+    var focusAfterHelp by remember { mutableStateOf(false) }
+    LaunchedEffect(focusAfterHelp) {
+        if (focusAfterHelp) {
+            searchFocus.requestFocus()
+            focusAfterHelp = false
+        }
+    }
     var showAdvancedSheet by remember { mutableStateOf(false) }
     var showSyntaxHelp by remember { mutableStateOf(false) }
     var action by remember { mutableStateOf<FlowAction?>(null) }
@@ -310,13 +325,17 @@ fun CaptureScreen(
             OutlinedTextField(
                 value = filter.query,
                 onValueChange = onFilterQueryChange,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                isError = state.filterSyntaxWarning != null,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .focusRequester(searchFocus),
                 placeholder = {
                     Text(
-                        text = if (filter.useRegex) "正则过滤 URL / Host / Path..."
-                        else "过滤 URL / ~b 正文 / ~bq 请求体 / ~bs 响应体 / !~a",
+                        text = if (filter.useRegex) "URL 正则或筛选表达式"
+                        else "URL、~m POST、~b 正文",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -454,7 +473,7 @@ fun CaptureScreen(
                     FilterChip(
                         selected = filter.minDurationMs >= 500L,
                         onClick = onToggleSlowFilter,
-                        label = { Text("慢>500ms") }
+                        label = { Text("慢≥500ms") }
                     )
                 }
                 item(key = "rw") {
@@ -517,6 +536,8 @@ fun CaptureScreen(
                             )
                             Text(
                                 text = when {
+                                    state.filterSyntaxWarning != null -> "请检查筛选条件或刷新列表"
+                                    state.isSearchingContent -> "正在筛选…"
                                     filter.hasActiveFilters && state.rawFlows.isNotEmpty() ->
                                         "当前过滤条件下无匹配请求（共 ${state.rawFlows.size} 条）"
                                     state.isCapturing -> "正在监听网络流量..."
@@ -604,6 +625,7 @@ fun CaptureScreen(
         FilterSyntaxHelpDialog(
             onInsertExample = { snippet ->
                 onAppendFilterQuery(snippet)
+                focusAfterHelp = true
                 showSyntaxHelp = false
             },
             onDismiss = { showSyntaxHelp = false }
@@ -637,7 +659,8 @@ fun CaptureScreen(
                 val cleanPath = targetFlow.path.substringBefore('?')
                 val prefix = cleanPath.substringBeforeLast('/').ifBlank { cleanPath }
                 if (prefix.isNotBlank()) {
-                    onAppendFilterQuery("~u $prefix")
+                    val literal = Regex.escape(prefix).replace("\\", "\\\\").replace("\"", "\\\"")
+                    onAppendFilterQuery("path:\"^$literal\"")
                 }
                 longPressedFlow = null
             },
@@ -1061,12 +1084,12 @@ private fun AdvancedFilterSheet(
             ) {
                 // 0. Body & Header Content Search (server-side in daemon)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionTitle("请求体 / 响应体 / Header 关键字搜索")
+                    SectionTitle("正文与标头")
                     OutlinedTextField(
                         value = filterState.bodyQuery,
                         onValueChange = { onUpdateFilter(filterState.copy(bodyQuery = it)) },
-                        label = { Text("正文关键字（请求体 + 响应体 + WS，等价 ~b）", fontSize = 12.sp) },
-                        placeholder = { Text("如 order_id、token 或中文关键词", fontSize = 12.sp) },
+                        label = { Text("全部正文（含 WS）", fontSize = 12.sp) },
+                        placeholder = { Text("如订单编号或商品名", fontSize = 12.sp) },
                         singleLine = true,
                         trailingIcon = {
                             if (filterState.bodyQuery.isNotEmpty()) {
@@ -1125,7 +1148,7 @@ private fun AdvancedFilterSheet(
                     OutlinedTextField(
                         value = filterState.headerQuery,
                         onValueChange = { onUpdateFilter(filterState.copy(headerQuery = it)) },
-                        label = { Text("Header 关键字（请求头 / 响应头，等价 ~h）", fontSize = 12.sp) },
+                        label = { Text("请求头或响应头", fontSize = 12.sp) },
                         placeholder = { Text("如 Authorization、Cookie、X-Trace-Id", fontSize = 12.sp) },
                         singleLine = true,
                         trailingIcon = {
@@ -1500,7 +1523,7 @@ private fun AdvancedFilterSheet(
                     SectionTitle("过滤选项开关")
                     FilterSwitchRow(
                         title = "隐藏静态资源 (!~a)",
-                        subtitle = "屏蔽图片、JS、CSS、字体、音视频等静态文件",
+                        subtitle = "按响应类型隐藏图片、JS、CSS 和字体",
                         checked = filterState.hideAssets,
                         onCheckedChange = { onUpdateFilter(filterState.copy(hideAssets = it)) }
                     )
@@ -1511,8 +1534,8 @@ private fun AdvancedFilterSheet(
                         onCheckedChange = { onUpdateFilter(filterState.copy(onlyRewritten = it)) }
                     )
                     FilterSwitchRow(
-                        title = "搜索框正则模式 (Regex)",
-                        subtitle = "将普通搜索词直接按正则表达式匹配",
+                        title = "高级搜索使用正则",
+                        subtitle = "适用于正文和标头输入框，也可将搜索框整体作为 URL 正则",
                         checked = filterState.useRegex,
                         onCheckedChange = { onUpdateFilter(filterState.copy(useRegex = it)) }
                     )
@@ -1613,7 +1636,7 @@ private fun FilterSyntaxHelpDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "兼容 mitmproxy（~b / ~bq / ~bs / ~h / ~d / ~u / ~m / ~c / ~t / !~a）与键值（body: / host: / status: / -排除）语法：",
+                    text = "直接输入正则匹配 URL。含空格的参数请加引号。正文和标头不支持环视或反向引用。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
