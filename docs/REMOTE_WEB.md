@@ -29,3 +29,7 @@ Android 应用中的“工具 → 桌面 Web 控制台”会启动一个局域�
 - 应用管理：读取已安装应用，设置白名单、黑名单、全局模式和目标 UID；抓包运行中会热更新 daemon，并与手机 App 状态实时同步。
 
 网页文件打包在 `android/app/src/main/assets/remote-web`，无需额外安装桌面客户端。
+
+## 接入 AI 工具（MCP）
+
+如需让 Claude Code、Cursor、VS Code、Antigravity 等 AI 工具直接检索、对比和调试抓包流量，参见 [SkyNet MCP Server](./MCP.md)。
