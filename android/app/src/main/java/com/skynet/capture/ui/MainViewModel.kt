@@ -19,6 +19,7 @@ import com.skynet.capture.core.ContentCategory
 import com.skynet.capture.core.DaemonController
 import com.skynet.capture.core.FilterPreset
 import com.skynet.capture.core.FlowFilterEngine
+import com.skynet.capture.core.FlowOrder
 import com.skynet.capture.core.ProtocolFilter
 import com.skynet.capture.data.model.ContentTerm
 import com.skynet.capture.core.RootManager
@@ -70,6 +71,7 @@ data class SkyNetUiState(
     val rawFlows: List<FlowSummary> = emptyList(),
     val flows: List<FlowSummary> = emptyList(),
     val totalFlows: Int = 0,
+    val flowOrder: FlowOrder = FlowOrder(),
     val filterState: CaptureFilterState = CaptureFilterState(),
     val filterSyntaxWarning: String? = null,
     val isSearchingContent: Boolean = false,
@@ -434,6 +436,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (filterJob?.isActive != true) refreshView(forceFetch = true)
     }
 
+    fun setFlowOrder(order: FlowOrder) {
+        if (_uiState.value.flowOrder == order) return
+        _uiState.update { it.copy(flowOrder = order) }
+        refreshView(forceFetch = false)
+    }
+
     private fun applyFilterStateChange(transform: (CaptureFilterState) -> CaptureFilterState) {
         val next = transform(_uiState.value.filterState)
         if (next == _uiState.value.filterState) return
@@ -465,7 +473,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 data.flows
             } else state.rawFlows
             val result = withContext(Dispatchers.Default) {
-                plan.evaluate(rows, appInfoCache::getAppInfoForUid)
+                val filtered = plan.evaluate(rows, appInfoCache::getAppInfoForUid)
+                filtered.copy(flows = state.flowOrder.applyTo(filtered.flows))
             }
             if (fetch) snapshotTerms = plan.terms
             _uiState.update {

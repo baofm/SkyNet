@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -91,6 +92,7 @@ import com.skynet.capture.core.CaptureFilterState
 import com.skynet.capture.core.ContentCategory
 import com.skynet.capture.core.FilterPreset
 import com.skynet.capture.core.FlowFilterEngine
+import com.skynet.capture.core.FlowOrder
 import com.skynet.capture.core.ProtocolFilter
 import com.skynet.capture.data.model.FlowSummary
 import com.skynet.capture.data.model.FlowRef
@@ -103,6 +105,7 @@ fun CaptureScreen(
     state: SkyNetUiState,
     appInfoCache: AppInfoCache,
     onToggleCapture: () -> Unit,
+    onOrderChange: (FlowOrder) -> Unit,
     onFilterQueryChange: (String) -> Unit,
     onAppendFilterQuery: (String) -> Unit,
     onUpdateFilterState: (CaptureFilterState) -> Unit,
@@ -144,6 +147,8 @@ fun CaptureScreen(
             focusAfterHelp = false
         }
     }
+    val listState = rememberLazyListState()
+    LaunchedEffect(state.flowOrder) { listState.scrollToItem(0) }
     var showAdvancedSheet by remember { mutableStateOf(false) }
     var showSyntaxHelp by remember { mutableStateOf(false) }
     var action by remember { mutableStateOf<FlowAction?>(null) }
@@ -408,6 +413,9 @@ fun CaptureScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                item(key = "order") {
+                    FlowOrderChip(state.flowOrder, onOrderChange)
+                }
                 item(key = "hide_assets") {
                     FilterChip(
                         selected = filter.hideAssets,
@@ -568,6 +576,7 @@ fun CaptureScreen(
                 }
             } else {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 88.dp)
                 ) {
