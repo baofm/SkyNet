@@ -27,6 +27,7 @@ use crate::store::{
     decode_body_for_display, find_header, now_timestamp_ms, NewFlow, WsFrame, MAX_BODY_BYTES,
     MAX_WS_FRAME_PREVIEW_BYTES,
 };
+use crate::upstream::{connect_upstream_tcp, DialOptions};
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
@@ -156,7 +157,8 @@ async fn handle_transparent_connection(
             || state.auto_bypass_hosts.contains(&host_key)
         {
             tracing::debug!("Transparent TLS passthrough -> {target_host}:{port} ({orig_dst})");
-            return tcp_passthrough(stream, orig_dst).await;
+            let dial_opts = state.dial_options();
+            return tcp_passthrough(stream, &target_host, port, Some(orig_dst), &dial_opts).await;
         }
 
         let mut server_cfg = (*state.ca.server_config_for_host(&target_host)?).clone();
@@ -229,7 +231,9 @@ async fn handle_transparent_connection(
     }
 
     // Non-HTTP or capture paused: transparent TCP passthrough
-    tcp_passthrough(stream, orig_dst).await
+    let dial_opts = state.dial_options();
+    let orig_host = orig_dst.ip().to_string();
+    tcp_passthrough(stream, &orig_host, orig_dst.port(), Some(orig_dst), &dial_opts).await
 }
 
 async fn handle_explicit_connection(
@@ -307,12 +311,8 @@ async fn handle_explicit_connect(
             || state.auto_bypass_hosts.contains(&host_key)
         {
             tracing::debug!("Explicit CONNECT TLS passthrough -> {target_host}:{connect_port}");
-            let upstream = TcpStream::connect((connect_host.as_str(), connect_port)).await?;
-            let _ = upstream.set_nodelay(true);
-            let mut client = stream;
-            let mut upstream = upstream;
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-            return Ok(());
+            let dial_opts = state.dial_options();
+            return tcp_passthrough(stream, &target_host, connect_port, None, &dial_opts).await;
         }
 
         let mut server_cfg = (*state.ca.server_config_for_host(&target_host)?).clone();
@@ -341,12 +341,9 @@ async fn handle_explicit_connect(
         .await;
     }
 
-    // Non-TLS over CONNECT: direct TCP tunnel
-    let mut upstream = TcpStream::connect((connect_host.as_str(), connect_port)).await?;
-    let _ = upstream.set_nodelay(true);
-    let mut client = stream;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-    Ok(())
+    // Non-TLS over CONNECT: direct TCP tunnel (honouring upstream proxy & custom Hosts)
+    let dial_opts = state.dial_options();
+    tcp_passthrough(stream, &connect_host, connect_port, None, &dial_opts).await
 }
 
 async fn serve_mitm_http<S>(
@@ -672,8 +669,11 @@ async fn forward_and_record(
         .map(|r| !r.action_type.eq_ignore_ascii_case("map_local") && !r.res_body_replace_from.is_empty())
         .unwrap_or(false);
 
+    let dial_opts = state.dial_options();
+    let tls_cfg = dial_opts.tls_config(&state.upstream_tls, &state.upstream_tls_insecure);
     match send_upstream_streaming(
-        Arc::clone(&state.upstream_tls),
+        tls_cfg,
+        &dial_opts,
         &upstream_scheme,
         &upstream_host,
         upstream_port,
@@ -1046,31 +1046,20 @@ async fn handle_websocket_upgrade(
     let is_tls = scheme.eq_ignore_ascii_case("https");
     let ws_protocol = if is_tls { "WSS" } else { "WS" };
 
-    // Connect to upstream TCP
-    let tcp = match if let Some(addr) = fallback_addr {
-        tokio::time::timeout(UPSTREAM_TIMEOUT, TcpStream::connect(addr)).await
-    } else {
-        tokio::time::timeout(UPSTREAM_TIMEOUT, TcpStream::connect((host, port))).await
-    } {
-        Ok(Ok(s)) => s,
-        Ok(Err(err)) => {
+    let dial_opts = state.dial_options();
+    let tls_cfg = dial_opts.tls_config(&state.upstream_tls, &state.upstream_tls_insecure);
+
+    // Connect to upstream TCP (honouring custom Hosts & optional upstream proxy)
+    let (tcp, remote_addr) = match connect_upstream_tcp(host, port, fallback_addr, &dial_opts).await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
             return error_response(
                 StatusCode::BAD_GATEWAY,
-                &format!("WebSocket upstream connect failed: {err}"),
-            );
-        }
-        Err(_) => {
-            return error_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "WebSocket upstream connect timed out",
+                &format!("WebSocket upstream connect failed: {err:#}"),
             );
         }
     };
-    let _ = tcp.set_nodelay(true);
-    let remote_addr = tcp
-        .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| format!("{host}:{port}"));
 
     if is_tls {
         let server_name = match ServerName::try_from(host.to_string()) {
@@ -1082,7 +1071,7 @@ async fn handle_websocket_upgrade(
                 );
             }
         };
-        let connector = TlsConnector::from(Arc::clone(&state.upstream_tls));
+        let connector = TlsConnector::from(tls_cfg);
         let tls_stream = match tokio::time::timeout(UPSTREAM_TIMEOUT, connector.connect(server_name, tcp)).await {
             Ok(Ok(s)) => s,
             Ok(Err(err)) => {
@@ -1580,6 +1569,7 @@ fn format_ws_payload(opcode_num: u8, payload: &[u8], total_len: usize) -> String
 #[allow(clippy::too_many_arguments)]
 pub async fn send_upstream_streaming(
     tls_cfg: Arc<rustls::ClientConfig>,
+    dial_opts: &DialOptions,
     scheme: &str,
     host: &str,
     port: u16,
@@ -1591,20 +1581,7 @@ pub async fn send_upstream_streaming(
 ) -> Result<UpstreamStream> {
     let started = Instant::now();
 
-    let tcp = if let Some(addr) = fallback_addr {
-        tokio::time::timeout(UPSTREAM_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .context("upstream TCP connect timed out")??
-    } else {
-        tokio::time::timeout(UPSTREAM_TIMEOUT, TcpStream::connect((host, port)))
-            .await
-            .context("upstream TCP connect timed out")??
-    };
-    let _ = tcp.set_nodelay(true);
-    let remote_addr = tcp
-        .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| format!("{host}:{port}"));
+    let (tcp, remote_addr) = connect_upstream_tcp(host, port, fallback_addr, dial_opts).await?;
 
     let resp = if scheme.eq_ignore_ascii_case("https") {
         let server_name = ServerName::try_from(host.to_string())
@@ -1669,6 +1646,7 @@ pub async fn send_upstream_streaming(
 #[allow(clippy::too_many_arguments)]
 pub async fn send_upstream_request(
     tls_cfg: Arc<rustls::ClientConfig>,
+    dial_opts: &DialOptions,
     scheme: &str,
     host: &str,
     port: u16,
@@ -1680,6 +1658,7 @@ pub async fn send_upstream_request(
 ) -> Result<UpstreamResponse> {
     let up = send_upstream_streaming(
         tls_cfg,
+        dial_opts,
         scheme,
         host,
         port,
@@ -1820,9 +1799,15 @@ where
     Ok(resp)
 }
 
-async fn tcp_passthrough(mut client: TcpStream, orig_dst: SocketAddr) -> Result<()> {
-    let mut upstream = TcpStream::connect(orig_dst).await?;
-    let _ = upstream.set_nodelay(true);
+async fn tcp_passthrough(
+    mut client: TcpStream,
+    target_host: &str,
+    target_port: u16,
+    fallback_addr: Option<SocketAddr>,
+    dial_opts: &DialOptions,
+) -> Result<()> {
+    let (mut upstream, _) =
+        connect_upstream_tcp(target_host, target_port, fallback_addr, dial_opts).await?;
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
 }

@@ -19,6 +19,7 @@ import com.skynet.capture.core.CaptureFilterState
 import com.skynet.capture.core.ContentCategory
 import com.skynet.capture.core.DaemonController
 import com.skynet.capture.core.FilterPreset
+import com.skynet.capture.core.FlowAnnotationStore
 import com.skynet.capture.core.FlowFilterEngine
 import com.skynet.capture.core.FlowOrder
 import com.skynet.capture.core.retainAnnotations
@@ -35,11 +36,15 @@ import com.skynet.capture.data.model.FlowDetail
 import com.skynet.capture.data.model.FlowRef
 import com.skynet.capture.data.model.FlowSummary
 import com.skynet.capture.data.model.HealthResponse
+import com.skynet.capture.data.model.NetworkConfig
 import com.skynet.capture.data.model.PendingBreakpoint
 import com.skynet.capture.data.model.ReplayRequest
 import com.skynet.capture.data.model.ReplayResponse
 import com.skynet.capture.data.model.ResolveBreakpointRequest
 import com.skynet.capture.data.model.RewriteRule
+import com.skynet.capture.data.model.SaveSessionRequest
+import com.skynet.capture.data.model.SessionMeta
+import com.skynet.capture.data.model.UpstreamProxyConfig
 import com.skynet.capture.data.prefs.SkyNetPreferences
 import com.skynet.capture.service.CaptureForegroundService
 import com.skynet.capture.service.FloatingWindowService
@@ -102,6 +107,11 @@ data class SkyNetUiState(
     val blockQuic: Boolean = true,
     val portMode: String = "standard", // standard, custom, all
     val customPortsText: String = SkyNetPreferences.DEFAULT_CUSTOM_PORTS,
+    val upstreamProxy: UpstreamProxyConfig = UpstreamProxyConfig(),
+    val hostMappingsText: String = "",
+    val ignoreUpstreamTlsErrors: Boolean = false,
+    val autoBypassHosts: List<String> = emptyList(),
+    val sessions: List<SessionMeta> = emptyList(),
 
     // v1.1 Rules & Breakpoints
     val rewriteRules: List<RewriteRule> = emptyList(),
@@ -137,6 +147,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var pollingJob: Job? = null
     private var bypassHotReloadJob: Job? = null
+    private var networkHotReloadJob: Job? = null
     private var filterJob: Job? = null
     private var appsLoadedOnce: Boolean = false
     private var snapshotTerms: List<ContentTerm>? = null
@@ -161,7 +172,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 blockQuic = prefs.blockQuic,
                 portMode = prefs.portMode,
                 customPortsText = prefs.customPorts,
-                savedFilterPresets = prefs.filterPresets
+                savedFilterPresets = prefs.filterPresets,
+                upstreamProxy = prefs.upstreamProxy,
+                hostMappingsText = prefs.hostMappingsText,
+                ignoreUpstreamTlsErrors = prefs.ignoreUpstreamTlsErrors
             )
         }
     }
@@ -179,7 +193,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     blockQuic = prefs.blockQuic,
                     portMode = prefs.portMode,
                     customPortsText = prefs.customPorts,
-                    savedFilterPresets = prefs.filterPresets
+                    savedFilterPresets = prefs.filterPresets,
+                    upstreamProxy = prefs.upstreamProxy,
+                    hostMappingsText = prefs.hostMappingsText,
+                    ignoreUpstreamTlsErrors = prefs.ignoreUpstreamTlsErrors
                 )
             }
             _uiState.update {
@@ -192,7 +209,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     blockQuic = loadedPrefs.blockQuic,
                     portMode = loadedPrefs.portMode,
                     customPortsText = loadedPrefs.customPortsText,
-                    savedFilterPresets = loadedPrefs.savedFilterPresets
+                    savedFilterPresets = loadedPrefs.savedFilterPresets,
+                    upstreamProxy = loadedPrefs.upstreamProxy,
+                    hostMappingsText = loadedPrefs.hostMappingsText,
+                    ignoreUpstreamTlsErrors = loadedPrefs.ignoreUpstreamTlsErrors
                 )
             }
 
@@ -216,7 +236,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val blockQuic: Boolean,
         val portMode: String,
         val customPortsText: String,
-        val savedFilterPresets: List<FilterPreset>
+        val savedFilterPresets: List<FilterPreset>,
+        val upstreamProxy: UpstreamProxyConfig,
+        val hostMappingsText: String,
+        val ignoreUpstreamTlsErrors: Boolean
     )
 
     private fun observeFloatingWindowState() {
@@ -319,7 +342,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     refreshCaInfo()
                     refreshRules()
+                    refreshAutoBypassHosts()
+                    refreshSessions()
                 }
+                syncNetworkConfigToDaemonQuietly()
             } else {
                 _uiState.update {
                     it.copy(
@@ -378,13 +404,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun buildCaptureStartRequest(state: SkyNetUiState): CaptureStartRequest {
         val bypassList = state.bypassHostsText.lines().map { it.trim() }.filter { it.isNotEmpty() }
         val customPorts = SkyNetPreferences.parsePorts(state.customPortsText)
+        val mappings = SkyNetPreferences.parseHostMappings(state.hostMappingsText)
         return CaptureStartRequest(
             mode = state.captureMode,
             targetUids = state.selectedUids.toList().sorted(),
             bypassHosts = bypassList,
             blockQuic = state.blockQuic,
             portMode = state.portMode,
-            customPorts = customPorts
+            customPorts = customPorts,
+            upstreamProxy = state.upstreamProxy,
+            hostMappings = mappings,
+            ignoreUpstreamTlsErrors = state.ignoreUpstreamTlsErrors
         )
     }
 
@@ -493,7 +523,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showMessage("这条记录已移出列表")
             return
         }
-        val updated = row.copy(marker = if (marked) ":star:" else "", comment = comment.trim())
+        val marker = if (marked) ":star:" else ""
+        val trimmedComment = comment.trim()
+        FlowAnnotationStore.set(ref, marker, trimmedComment)
+        val updated = row.copy(marker = marker, comment = trimmedComment)
         _uiState.update {
             it.copy(
                 rawFlows = state.rawFlows.map { item -> if (item === row) updated else item },
@@ -982,6 +1015,186 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             hotReloadCaptureRules()
         } else {
             showMessage("自定义端口已保存: $normalized")
+        }
+    }
+
+    fun updateUpstreamProxy(config: UpstreamProxyConfig) {
+        val cleaned = config.copy(
+            scheme = if (config.scheme.equals("socks5", true)) "socks5" else "http",
+            host = config.host.trim(),
+            port = config.port.coerceIn(1, 65535),
+            username = config.username.trim()
+        )
+        prefs.upstreamProxy = cleaned
+        _uiState.update { it.copy(upstreamProxy = cleaned) }
+        pushNetworkConfigToDaemon(showToast = true)
+    }
+
+    fun updateHostMappingsText(text: String) {
+        prefs.hostMappingsText = text
+        _uiState.update { it.copy(hostMappingsText = text) }
+        networkHotReloadJob?.cancel()
+        networkHotReloadJob = viewModelScope.launch {
+            delay(650L)
+            pushNetworkConfigToDaemon(showToast = false)
+        }
+    }
+
+    fun setIgnoreUpstreamTlsErrors(ignore: Boolean) {
+        prefs.ignoreUpstreamTlsErrors = ignore
+        _uiState.update { it.copy(ignoreUpstreamTlsErrors = ignore) }
+        pushNetworkConfigToDaemon(showToast = true)
+    }
+
+    fun refreshAutoBypassHosts() {
+        viewModelScope.launch {
+            apiClient.getAutoBypassHosts().onSuccess { resp ->
+                _uiState.update { it.copy(autoBypassHosts = resp.hosts) }
+            }
+        }
+    }
+
+    fun clearAutoBypassHosts() {
+        viewModelScope.launch {
+            apiClient.clearAutoBypassHosts().onSuccess { resp ->
+                _uiState.update { it.copy(autoBypassHosts = emptyList()) }
+                showMessage("已清除 ${resp.cleared} 个自动放行域名")
+            }.onFailure { err ->
+                showMessage("清除自动放行域名失败: ${err.message}")
+            }
+        }
+    }
+
+    // ---- v1.2 Sessions & HAR Import ----
+
+    fun refreshSessions() {
+        viewModelScope.launch {
+            apiClient.getSessions().onSuccess { resp ->
+                _uiState.update { it.copy(sessions = resp.sessions) }
+            }
+        }
+    }
+
+    fun saveCurrentSession(name: String, note: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val res = apiClient.saveSession(SaveSessionRequest(name.trim().ifBlank { null }, note.trim().ifBlank { null }))
+            _uiState.update { it.copy(isBusy = false) }
+            res.onSuccess { meta ->
+                showMessage("已归档会话「${meta.name}」(${meta.flowCount} 条)")
+                refreshSessions()
+            }.onFailure { err ->
+                showMessage("保存会话失败: ${err.message}")
+            }
+        }
+    }
+
+    fun loadSavedSession(id: String, replace: Boolean) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val res = apiClient.loadSession(id, replace)
+            _uiState.update { it.copy(isBusy = false) }
+            res.onSuccess { resp ->
+                if (replace) FlowAnnotationStore.clear()
+                showMessage("已加载会话（${resp.loaded} 条记录）")
+                fetchFlowsOnce()
+                refreshDaemonHealth()
+            }.onFailure { err ->
+                showMessage("加载会话失败: ${err.message}")
+            }
+        }
+    }
+
+    fun renameSavedSession(id: String, name: String, note: String) {
+        viewModelScope.launch {
+            apiClient.updateSession(id, SaveSessionRequest(name.trim(), note.trim())).onSuccess {
+                showMessage("已更新会话信息")
+                refreshSessions()
+            }.onFailure { err ->
+                showMessage("更新会话失败: ${err.message}")
+            }
+        }
+    }
+
+    fun deleteSavedSession(id: String) {
+        viewModelScope.launch {
+            apiClient.deleteSession(id).onSuccess {
+                showMessage("已删除历史会话")
+                refreshSessions()
+            }.onFailure { err ->
+                showMessage("删除会话失败: ${err.message}")
+            }
+        }
+    }
+
+    fun importHarFromUri(uri: Uri, replace: Boolean, saveAs: String? = null) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val textRes = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: error("无法读取所选文件")
+                    require(bytes.size <= 24 * 1024 * 1024) { "HAR 文件不能超过 24 MiB" }
+                    bytes.toString(Charsets.UTF_8)
+                }
+            }
+            if (textRes.isFailure) {
+                _uiState.update { it.copy(isBusy = false) }
+                showMessage(textRes.exceptionOrNull()?.message ?: "读取 HAR 失败")
+                return@launch
+            }
+            if (!_uiState.value.isDaemonOnline) {
+                val started = daemonController.startDaemon()
+                if (started.isFailure) {
+                    _uiState.update { it.copy(isBusy = false) }
+                    showMessage(started.exceptionOrNull()?.message ?: "Daemon 未启动")
+                    return@launch
+                }
+            }
+            val res = apiClient.importHar(textRes.getOrThrow(), replace, saveAs)
+            _uiState.update { it.copy(isBusy = false) }
+            res.onSuccess { resp ->
+                if (replace) FlowAnnotationStore.clear()
+                showMessage("已导入 ${resp.imported} 条 HAR 记录")
+                fetchFlowsOnce()
+                refreshSessions()
+                refreshDaemonHealth()
+            }.onFailure { err ->
+                showMessage("导入 HAR 失败: ${err.message}")
+            }
+        }
+    }
+
+    private fun syncNetworkConfigToDaemonQuietly() {
+        viewModelScope.launch {
+            val state = _uiState.value
+            apiClient.updateNetworkConfig(
+                NetworkConfig(
+                    upstreamProxy = state.upstreamProxy,
+                    hostMappings = SkyNetPreferences.parseHostMappings(state.hostMappingsText),
+                    ignoreUpstreamTlsErrors = state.ignoreUpstreamTlsErrors
+                )
+            )
+        }
+    }
+
+    private fun pushNetworkConfigToDaemon(showToast: Boolean) {
+        viewModelScope.launch {
+            val state = _uiState.value
+            val config = NetworkConfig(
+                upstreamProxy = state.upstreamProxy,
+                hostMappings = SkyNetPreferences.parseHostMappings(state.hostMappingsText),
+                ignoreUpstreamTlsErrors = state.ignoreUpstreamTlsErrors
+            )
+            if (!state.isDaemonOnline) {
+                if (showToast) showMessage("网络配置已保存，启动 Daemon 后自动生效")
+                return@launch
+            }
+            apiClient.updateNetworkConfig(config).onSuccess {
+                if (showToast) showMessage("网络配置已热更新到 Daemon")
+            }.onFailure { err ->
+                if (showToast) showMessage("更新网络配置失败: ${err.message}")
+            }
         }
     }
 

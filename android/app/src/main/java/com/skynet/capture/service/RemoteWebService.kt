@@ -14,22 +14,39 @@ import com.skynet.capture.BuildConfig
 import androidx.core.app.NotificationCompat
 import com.skynet.capture.MainActivity
 import com.skynet.capture.core.AppInfoCache
+import com.skynet.capture.core.BodyFormatter
 import com.skynet.capture.core.CaptureFilterState
 import com.skynet.capture.core.ContentCategory
 import com.skynet.capture.core.DaemonController
+import com.skynet.capture.core.FlowAnnotation
+import com.skynet.capture.core.FlowAnnotationStore
 import com.skynet.capture.core.FlowFilterEngine
+import com.skynet.capture.core.ProtobufSchemaStore
 import com.skynet.capture.core.ProtocolFilter
+import com.skynet.capture.core.RootManager
 import com.skynet.capture.data.api.DaemonApiClient
+import com.skynet.capture.data.model.CaInfo
 import com.skynet.capture.data.model.CaptureStartRequest
 import com.skynet.capture.data.model.CreateBreakpointRuleRequest
 import com.skynet.capture.data.model.CreateRewriteRuleRequest
+import com.skynet.capture.data.model.FlowDetail
 import com.skynet.capture.data.model.FlowRef
 import com.skynet.capture.data.model.FlowSummary
 import com.skynet.capture.data.model.HealthResponse
+import com.skynet.capture.data.model.HostMapping
+import com.skynet.capture.data.model.LoadSessionRequest
+import com.skynet.capture.data.model.NetworkConfig
 import com.skynet.capture.data.model.ReplayRequest
 import com.skynet.capture.data.model.ResolveBreakpointRequest
+import com.skynet.capture.data.model.SaveSessionRequest
+import com.skynet.capture.data.model.UpstreamProxyConfig
 import com.skynet.capture.data.prefs.RemoteWebPreferences
 import com.skynet.capture.data.prefs.SkyNetPreferences
+import com.skynet.capture.xposed.HookStatus
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,7 +77,6 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
-import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class RemoteWebStatus(
@@ -267,11 +283,12 @@ private class RemoteSession(
     @Volatile
     var pairingCode: String = ""
         private set
-    private val tokens = CopyOnWriteArraySet<String>()
+    private val tokensLock = Any()
+    private val tokens = ArrayDeque<String>()
 
     fun reset() {
         pairingCode = (100000 + random.nextInt(900000)).toString()
-        tokens.clear()
+        synchronized(tokensLock) { tokens.clear() }
     }
 
     fun pair(code: String): String? {
@@ -282,8 +299,10 @@ private class RemoteSession(
         val bytes = ByteArray(32)
         random.nextBytes(bytes)
         val generated = bytes.joinToString("") { "%02x".format(Locale.US, it) }
-        if (tokens.size >= 16) tokens.clear()
-        tokens.add(generated)
+        synchronized(tokensLock) {
+            while (tokens.size >= 16) tokens.removeFirst()
+            tokens.addLast(generated)
+        }
         return generated
     }
 
@@ -291,11 +310,14 @@ private class RemoteSession(
         val supplied = request.headers["authorization"]?.removePrefix("Bearer ")?.trim()
         if (supplied.isNullOrBlank()) return false
         val suppliedBytes = supplied.toByteArray()
-        return tokens.any { MessageDigest.isEqual(suppliedBytes, it.toByteArray()) }
+        val snapshot = synchronized(tokensLock) { tokens.toList() }
+        return snapshot.any { MessageDigest.isEqual(suppliedBytes, it.toByteArray()) }
     }
 
+    fun activeTokenCount(): Int = synchronized(tokensLock) { tokens.size }
+
     fun invalidate() {
-        tokens.clear()
+        synchronized(tokensLock) { tokens.clear() }
         pairingCode = ""
     }
 }
@@ -365,7 +387,62 @@ private data class RemoteCaptureConfig(
     val portMode: String = "standard",
     val customPorts: List<Int> = listOf(80, 443, 8080, 8443),
     val flowCount: Int = 0,
-    val pendingBreakpoints: Int = 0
+    val pendingBreakpoints: Int = 0,
+    val upstreamProxyEnabled: Boolean = false,
+    val hostMappingsCount: Int = 0,
+    val ignoreUpstreamTlsErrors: Boolean = false,
+    val autoBypassCount: Int = 0
+)
+
+@Serializable
+private data class RemoteNetworkConfig(
+    val upstreamProxy: UpstreamProxyConfig = UpstreamProxyConfig(),
+    val hostMappings: List<HostMapping> = emptyList(),
+    val hostMappingsText: String = "",
+    val ignoreUpstreamTlsErrors: Boolean = false
+)
+
+@Serializable
+private data class RemoteNetworkUpdateRequest(
+    val upstreamProxy: UpstreamProxyConfig? = null,
+    val hostMappings: List<HostMapping>? = null,
+    val hostMappingsText: String? = null,
+    val ignoreUpstreamTlsErrors: Boolean? = null
+)
+
+@Serializable
+private data class RemoteDiagnosticsResponse(
+    val daemonOnline: Boolean = false,
+    val daemonVersion: String = "",
+    val capturing: Boolean = false,
+    val rootAvailable: Boolean = false,
+    val lsposedActive: Boolean = false,
+    val caInfo: CaInfo? = null,
+    val caSystemReady: Boolean = false,
+    val caSystemDetails: String = "",
+    val autoBypassHosts: List<String> = emptyList(),
+    val protobufSchemaFiles: Int = 0,
+    val activeSessions: Int = 0
+)
+
+@Serializable
+private data class RemoteAnnotationRequest(
+    val id: Long,
+    val timestampMs: Long,
+    val marker: String = "",
+    val comment: String = ""
+)
+
+@Serializable
+private data class RemoteAnnotationsResponse(
+    val annotations: List<FlowAnnotation> = emptyList()
+)
+
+@Serializable
+private data class RemoteDecodedPreview(
+    val format: String = "",
+    val json: String = "",
+    val note: String = ""
 )
 
 @Serializable
@@ -408,6 +485,7 @@ private data class RemoteFlowFilterRequest(
     val invertMatch: Boolean = false,
     val hideAssets: Boolean = false,
     val onlyRewritten: Boolean = false,
+    val onlyMarked: Boolean = false,
     val methods: List<String> = emptyList(),
     val statusGroups: List<String> = emptyList(),
     val contentCategories: List<String> = emptyList(),
@@ -416,7 +494,9 @@ private data class RemoteFlowFilterRequest(
     val minResponseBytes: Long = 0L,
     val focusHosts: List<String> = emptyList(),
     val excludeHosts: List<String> = emptyList(),
-    val selectedAppUids: List<Int> = emptyList()
+    val selectedAppUids: List<Int> = emptyList(),
+    val limit: Int? = null,
+    val offset: Int? = null
 )
 
 @Serializable
@@ -430,9 +510,12 @@ private data class RemoteFlowFilterResponse(
     val flows: List<FlowSummary> = emptyList(),
     val total: Int = 0,
     val matched: Int = 0,
+    val offset: Int = 0,
+    val hasMore: Boolean = false,
     val syntaxWarning: String? = null,
     val topHosts: List<HostFacet> = emptyList(),
-    val capturedApps: List<AppFacet> = emptyList()
+    val capturedApps: List<AppFacet> = emptyList(),
+    val annotations: List<FlowAnnotation> = emptyList()
 )
 
 private class RemoteGateway(
@@ -476,13 +559,26 @@ private class RemoteGateway(
             path == "/capture" && request.method == "PUT" -> updateCapture(request)
             path == "/capture/start" && request.method == "POST" -> startCapture(request)
             path == "/capture/stop" && request.method == "POST" -> stopCapture()
+            path == "/network" && request.method == "GET" -> getNetworkConfig()
+            path == "/network" && request.method == "PUT" -> updateNetworkConfig(request)
+            path == "/diagnostics" && request.method == "GET" -> diagnostics()
+            path == "/bypass/auto" && request.method == "DELETE" -> clearAutoBypass()
+            path == "/annotations" && request.method == "GET" -> jsonOk(RemoteAnnotationsResponse(FlowAnnotationStore.snapshot()))
+            path == "/annotations" && request.method == "PUT" -> updateAnnotation(request)
             path == "/flows" && request.method == "GET" -> flows(request)
             path == "/flows/filter" && request.method == "POST" -> filterFlows(request)
             path == "/flows" && request.method == "DELETE" -> clearFlows()
             path == "/flows/remove" && request.method == "POST" -> removeFlows(request)
             path == "/flows/export/har" && request.method == "GET" -> exportHar(request)
             path == "/flows/export/har" && request.method == "POST" -> exportSelectedHar(request)
-            path.startsWith("/flows/") && request.method == "GET" -> flowDetail(path)
+            path == "/flows/import/har" && request.method == "POST" -> importHar(request)
+            path.startsWith("/flows/") && request.method == "GET" -> flowDetail(path, request)
+            path == "/sessions" && request.method == "GET" -> listSessions()
+            path == "/sessions/save" && request.method == "POST" -> saveSession(request)
+            path.startsWith("/sessions/") && path.endsWith("/load") && request.method == "POST" ->
+                loadSession(path, request)
+            path.startsWith("/sessions/") && request.method == "PUT" -> updateSession(path, request)
+            path.startsWith("/sessions/") && request.method == "DELETE" -> deleteSession(path)
             path == "/replay" && request.method == "POST" -> replay(request)
             path == "/rules/rewrite" && request.method == "GET" -> rewriteRules()
             path == "/rules/rewrite" && request.method == "POST" -> upsertRewrite(request)
@@ -558,9 +654,88 @@ private class RemoteGateway(
                 portMode = prefs.portMode,
                 customPorts = SkyNetPreferences.parsePorts(prefs.customPorts),
                 flowCount = health.flowCount,
-                pendingBreakpoints = health.pendingBreakpoints
+                pendingBreakpoints = health.pendingBreakpoints,
+                upstreamProxyEnabled = health.upstreamProxyEnabled || prefs.upstreamProxy.let { it.enabled && it.host.isNotBlank() },
+                hostMappingsCount = prefs.hostMappings.size,
+                ignoreUpstreamTlsErrors = prefs.ignoreUpstreamTlsErrors,
+                autoBypassCount = health.autoBypassCount
             )
         )
+    }
+
+    private suspend fun getNetworkConfig(): RemoteResponse = jsonOk(
+        RemoteNetworkConfig(
+            upstreamProxy = prefs.upstreamProxy,
+            hostMappings = prefs.hostMappings,
+            hostMappingsText = prefs.hostMappingsText,
+            ignoreUpstreamTlsErrors = prefs.ignoreUpstreamTlsErrors
+        )
+    )
+
+    private suspend fun updateNetworkConfig(request: RemoteRequest): RemoteResponse {
+        val update = decode<RemoteNetworkUpdateRequest>(request.body) ?: return error(400, "网络配置格式错误")
+        update.upstreamProxy?.let { proxy ->
+            prefs.upstreamProxy = proxy.copy(
+                scheme = if (proxy.scheme.equals("socks5", true)) "socks5" else "http",
+                host = proxy.host.trim(),
+                port = proxy.port.coerceIn(1, 65535),
+                username = proxy.username.trim()
+            )
+        }
+        when {
+            update.hostMappings != null -> prefs.hostMappings = update.hostMappings
+            update.hostMappingsText != null -> prefs.hostMappingsText = update.hostMappingsText
+        }
+        update.ignoreUpstreamTlsErrors?.let { prefs.ignoreUpstreamTlsErrors = it }
+        api.updateNetworkConfig(
+            NetworkConfig(
+                upstreamProxy = prefs.upstreamProxy,
+                hostMappings = prefs.hostMappings,
+                ignoreUpstreamTlsErrors = prefs.ignoreUpstreamTlsErrors
+            )
+        )
+        RemoteWebService.notifyStateChanged()
+        return getNetworkConfig()
+    }
+
+    private suspend fun diagnostics(): RemoteResponse {
+        val health = api.getHealth().getOrNull()
+        val caInfo = if (health != null) api.getCaInfo().getOrNull() else null
+        val caStatus = if (caInfo != null && caInfo.exists && caInfo.subjectHashName.isNotBlank()) {
+            daemon.checkSystemCaInstalled(caInfo.subjectHashName)
+        } else null
+        val autoBypass = if (health != null) api.getAutoBypassHosts().getOrNull()?.hosts.orEmpty() else emptyList()
+        val rootOk = runCatching { RootManager.isRootAvailable() }.getOrDefault(false)
+        val protoFiles = runCatching { ProtobufSchemaStore.get(appContext).load().fileCount }.getOrDefault(0)
+        return jsonOk(
+            RemoteDiagnosticsResponse(
+                daemonOnline = health != null,
+                daemonVersion = health?.version.orEmpty(),
+                capturing = health?.capturing == true,
+                rootAvailable = rootOk,
+                lsposedActive = HookStatus.isModuleActive(),
+                caInfo = caInfo,
+                caSystemReady = caStatus?.isReady == true,
+                caSystemDetails = caStatus?.details ?: if (health == null) "Daemon 未运行" else "CA 证书尚未生成",
+                autoBypassHosts = autoBypass,
+                protobufSchemaFiles = protoFiles,
+                activeSessions = session.activeTokenCount()
+            )
+        )
+    }
+
+    private suspend fun clearAutoBypass(): RemoteResponse =
+        api.clearAutoBypassHosts().fold({
+            RemoteWebService.notifyStateChanged()
+            jsonOk(it)
+        }, { error(503, it.message ?: "无法清除自动放行域名") })
+
+    private fun updateAnnotation(request: RemoteRequest): RemoteResponse {
+        val input = decode<RemoteAnnotationRequest>(request.body) ?: return error(400, "标注格式错误")
+        val ref = FlowRef(input.id, input.timestampMs)
+        FlowAnnotationStore.set(ref, input.marker, input.comment)
+        RemoteWebService.notifyStateChanged()
+        return jsonOk(FlowAnnotation(input.id, input.timestampMs, input.marker.trim(), input.comment.trim()))
     }
 
     private suspend fun updateCapture(request: RemoteRequest): RemoteResponse {
@@ -600,7 +775,10 @@ private class RemoteGateway(
             bypassHosts = prefs.bypassHosts,
             blockQuic = prefs.blockQuic,
             portMode = prefs.portMode,
-            customPorts = SkyNetPreferences.parsePorts(prefs.customPorts)
+            customPorts = SkyNetPreferences.parsePorts(prefs.customPorts),
+            upstreamProxy = prefs.upstreamProxy,
+            hostMappings = prefs.hostMappings,
+            ignoreUpstreamTlsErrors = prefs.ignoreUpstreamTlsErrors
         )
         return api.startCapture(req).map { resp ->
             if (resp.capturing) {
@@ -654,6 +832,7 @@ private class RemoteGateway(
 
     private suspend fun clearFlows(): RemoteResponse =
         api.clearFlows().fold({
+            FlowAnnotationStore.clear()
             RemoteWebService.notifyStateChanged()
             jsonOk(it)
         }, { error(503, it.message ?: "无法清空流量") })
@@ -661,14 +840,71 @@ private class RemoteGateway(
     private suspend fun removeFlows(request: RemoteRequest): RemoteResponse {
         val refs = decode<List<FlowRef>>(request.body) ?: return error(400, "记录选择格式错误")
         return api.removeFlows(refs).fold({
+            refs.forEach { FlowAnnotationStore.set(it, "", "") }
             RemoteWebService.notifyStateChanged()
             jsonOk(it)
         }, { error(409, it.message ?: "记录已发生变化") })
     }
 
-    private suspend fun flowDetail(path: String): RemoteResponse {
+    private suspend fun flowDetail(path: String, request: RemoteRequest): RemoteResponse {
         val id = path.substringAfterLast('/').toLongOrNull() ?: return error(400, "记录 ID 错误")
-        return api.getFlowDetail(id).fold({ jsonOk(it) }, { error(404, it.message ?: "记录不存在") })
+        val detail = api.getFlowDetail(id).getOrElse { return error(404, it.message ?: "记录不存在") }
+        val annotation = FlowAnnotationStore.get(FlowRef(detail.id, detail.timestampMs))
+        val shouldDecode = request.query["decode"]?.equals("true", true) == true
+        if (!shouldDecode && annotation == null) return jsonOk(detail)
+
+        val baseObj = json.encodeToJsonElement(detail).jsonObject.toMutableMap()
+        if (annotation != null) {
+            baseObj["marker"] = JsonPrimitive(annotation.first)
+            baseObj["comment"] = JsonPrimitive(annotation.second)
+        }
+        if (shouldDecode) {
+            val schemaStore = runCatching { ProtobufSchemaStore.get(appContext) }.getOrNull()
+            val schema = runCatching { schemaStore?.load()?.schema }.getOrNull()
+            buildDecodedPreview(detail, response = false, schemaStore = schemaStore, schema = schema)?.let {
+                baseObj["decoded_req_preview"] = json.encodeToJsonElement(it)
+            }
+            buildDecodedPreview(detail, response = true, schemaStore = schemaStore, schema = schema)?.let {
+                baseObj["decoded_res_preview"] = json.encodeToJsonElement(it)
+            }
+        }
+        return RemoteResponse.json(200, json.encodeToString(JsonObject(baseObj)))
+    }
+
+    private fun buildDecodedPreview(
+        detail: FlowDetail,
+        response: Boolean,
+        schemaStore: ProtobufSchemaStore?,
+        schema: com.skynet.capture.core.ProtobufSchema?
+    ): RemoteDecodedPreview? {
+        val headers = if (response) detail.resHeaders else detail.reqHeaders
+        val text = if (response) detail.resBodyText else detail.reqBodyText
+        val base64 = if (response) detail.resBodyBase64 else detail.reqBodyBase64
+        val isBinary = if (response) detail.resIsBinary else detail.reqIsBinary
+        val truncated = if (response) detail.resTextTruncated else detail.reqTextTruncated
+        val size = if (response) detail.resSize else detail.reqSize
+        if (text.isEmpty() && base64.isEmpty()) return null
+
+        val explicitType = schemaStore?.selectedType(detail.host, detail.path, response)
+        val protoMsg = schema?.message(detail.path, response, explicitType)
+        val preview = BodyFormatter.preparePreview(text, base64, isBinary, truncated, size, headers, protoMsg)
+        val grpc = preview.grpc
+        if (grpc != null) {
+            return RemoteDecodedPreview(
+                format = "protobuf",
+                json = grpc.json.orEmpty(),
+                note = grpc.note
+            )
+        }
+        val expanded = preview.jsonText
+        if (expanded != text && expanded.isNotEmpty()) {
+            return RemoteDecodedPreview(
+                format = "encoded_json",
+                json = expanded,
+                note = "已展开 URL/嵌套编码 JSON 预览"
+            )
+        }
+        return null
     }
 
     private suspend fun filterFlows(request: RemoteRequest): RemoteResponse {
@@ -683,6 +919,7 @@ private class RemoteGateway(
             invertMatch = req.invertMatch,
             hideAssets = req.hideAssets,
             onlyRewritten = req.onlyRewritten,
+            onlyMarked = req.onlyMarked,
             methods = req.methods.map { it.uppercase(Locale.US) }.filter { it.isNotBlank() }.toSet(),
             statusGroups = req.statusGroups.map { it.lowercase(Locale.US) }.filter { it.isNotBlank() }.toSet(),
             contentCategories = req.contentCategories.mapNotNull {
@@ -705,8 +942,24 @@ private class RemoteGateway(
             val msg = if (err.startsWith("HTTP 400")) err.substringAfter(": ", err) else "无法读取流量"
             return error(status, msg)
         }
-        val allFlows = viewRes.getOrThrow().flows
+        val rawFlows = viewRes.getOrThrow().flows
+        FlowAnnotationStore.pruneTo(rawFlows)
+        val allFlows = FlowAnnotationStore.applyTo(rawFlows)
         val eval = plan.evaluate(allFlows, apps::getAppInfoForUid)
+
+        val offset = (req.offset ?: 0).coerceAtLeast(0)
+        val limit = req.limit?.coerceIn(1, 2000)
+        val pageFlows = if (limit != null) {
+            eval.flows.drop(offset).take(limit)
+        } else if (offset > 0) {
+            eval.flows.drop(offset)
+        } else {
+            eval.flows
+        }
+        val hasMore = offset + pageFlows.size < eval.flows.size
+
+        val pageRefs = pageFlows.map(::FlowRef).toSet()
+        val pageAnnotations = FlowAnnotationStore.snapshot().filter { FlowRef(it.id, it.timestampMs) in pageRefs }
 
         val topHosts = allFlows
             .asSequence()
@@ -732,12 +985,15 @@ private class RemoteGateway(
 
         return jsonOk(
             RemoteFlowFilterResponse(
-                flows = eval.flows,
+                flows = pageFlows,
                 total = allFlows.size,
                 matched = eval.flows.size,
+                offset = offset,
+                hasMore = hasMore,
                 syntaxWarning = eval.syntaxWarning,
                 topHosts = topHosts,
-                capturedApps = capturedApps
+                capturedApps = capturedApps,
+                annotations = pageAnnotations
             )
         )
     }
@@ -757,6 +1013,58 @@ private class RemoteGateway(
             { RemoteResponse.text(200, it, "application/json; charset=utf-8") },
             { error(503, it.message ?: "无法导出 HAR") }
         )
+    }
+
+    private suspend fun importHar(request: RemoteRequest): RemoteResponse {
+        val replace = request.query["replace"]?.equals("true", true) == true
+        val saveAs = request.query["save_as"]?.trim()?.takeIf { it.isNotEmpty() }
+        if (request.body.isBlank()) return error(400, "HAR 内容为空")
+        return api.importHar(request.body, replace, saveAs).fold({
+            if (replace) FlowAnnotationStore.clear()
+            RemoteWebService.notifyStateChanged()
+            jsonOk(it)
+        }, { error(400, it.message ?: "导入 HAR 失败") })
+    }
+
+    private suspend fun listSessions(): RemoteResponse =
+        api.getSessions().fold({ jsonOk(it) }, { error(503, it.message ?: "无法读取历史会话") })
+
+    private suspend fun saveSession(request: RemoteRequest): RemoteResponse {
+        val body = decode<SaveSessionRequest>(request.body) ?: SaveSessionRequest()
+        return api.saveSession(body).fold({
+            RemoteWebService.notifyStateChanged()
+            jsonOk(it)
+        }, { error(400, it.message ?: "保存会话失败") })
+    }
+
+    private suspend fun updateSession(path: String, request: RemoteRequest): RemoteResponse {
+        val id = path.removePrefix("/sessions/").trim()
+        if (id.isEmpty() || '/' in id) return error(400, "会话 ID 错误")
+        val body = decode<SaveSessionRequest>(request.body) ?: return error(400, "会话信息格式错误")
+        return api.updateSession(id, body).fold({
+            RemoteWebService.notifyStateChanged()
+            jsonOk(it)
+        }, { error(404, it.message ?: "会话不存在") })
+    }
+
+    private suspend fun loadSession(path: String, request: RemoteRequest): RemoteResponse {
+        val id = path.removePrefix("/sessions/").removeSuffix("/load").trim()
+        if (id.isEmpty() || '/' in id) return error(400, "会话 ID 错误")
+        val body = decode<LoadSessionRequest>(request.body) ?: LoadSessionRequest(replace = true)
+        return api.loadSession(id, body.replace).fold({
+            if (body.replace) FlowAnnotationStore.clear()
+            RemoteWebService.notifyStateChanged()
+            jsonOk(it)
+        }, { error(404, it.message ?: "加载会话失败") })
+    }
+
+    private suspend fun deleteSession(path: String): RemoteResponse {
+        val id = path.removePrefix("/sessions/").trim()
+        if (id.isEmpty() || '/' in id) return error(400, "会话 ID 错误")
+        return api.deleteSession(id).fold({
+            RemoteWebService.notifyStateChanged()
+            jsonOk(it)
+        }, { error(404, it.message ?: "会话不存在") })
     }
 
     private suspend fun replay(request: RemoteRequest): RemoteResponse {
@@ -936,7 +1244,7 @@ private fun readRequest(input: BufferedInputStream): RemoteRequest {
         val index = line.indexOf(':')
         if (index <= 0) null else line.substring(0, index).trim().lowercase() to line.substring(index + 1).trim()
     }.toMap()
-    val length = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 2 * 1024 * 1024) ?: 0
+    val length = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 24 * 1024 * 1024) ?: 0
     val bodyBytes = ByteArray(length)
     var bodyOffset = 0
     while (bodyOffset < length) {

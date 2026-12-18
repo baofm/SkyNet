@@ -588,6 +588,7 @@ mod tests {
             block_quic: true,
             port_mode: PortMode::Standard,
             custom_ports: vec![80, 443, 8080, 8443],
+            ..Default::default()
         };
         let cmds_std = mgr.build_nat_commands(&cfg_std, 0);
         let joined_std: Vec<String> = cmds_std.iter().map(|c| c.join(" ")).collect();
@@ -608,6 +609,7 @@ mod tests {
             block_quic: true,
             port_mode: PortMode::Custom,
             custom_ports: vec![0, 8080, 8443, 8080, 18080, 18081, 9090],
+            ..Default::default()
         };
         let cmds_custom = mgr.build_nat_commands(&cfg_custom, 0);
         let redirect_custom: Vec<String> = cmds_custom
@@ -629,6 +631,7 @@ mod tests {
             block_quic: true,
             port_mode: PortMode::All,
             custom_ports: vec![],
+            ..Default::default()
         };
         let cmds_all = mgr.build_nat_commands(&cfg_all, 0);
         let joined_all: Vec<String> = cmds_all.iter().map(|c| c.join(" ")).collect();
@@ -655,6 +658,7 @@ mod tests {
             block_quic: true,
             port_mode: PortMode::Standard,
             custom_ports: vec![],
+            ..Default::default()
         };
 
         let nat6: Vec<String> = mgr

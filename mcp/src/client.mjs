@@ -36,7 +36,7 @@ export class SkyNetClient {
     let payload;
     if (body !== undefined) {
       headers["Content-Type"] = "application/json; charset=utf-8";
-      payload = JSON.stringify(body);
+      payload = typeof body === "string" ? body : JSON.stringify(body);
     }
 
     const controller = new AbortController();
@@ -110,6 +110,30 @@ export class SkyNetClient {
     return this.request("GET", "/remote-api/v1/capture");
   }
 
+  getNetworkConfig() {
+    return this.request("GET", "/remote-api/v1/network");
+  }
+
+  updateNetworkConfig(payload) {
+    return this.request("PUT", "/remote-api/v1/network", { body: payload });
+  }
+
+  getDiagnostics() {
+    return this.request("GET", "/remote-api/v1/diagnostics", { timeoutMs: 8000 });
+  }
+
+  clearAutoBypass() {
+    return this.request("DELETE", "/remote-api/v1/bypass/auto");
+  }
+
+  getAnnotations() {
+    return this.request("GET", "/remote-api/v1/annotations");
+  }
+
+  setAnnotation(payload) {
+    return this.request("PUT", "/remote-api/v1/annotations", { body: payload });
+  }
+
   updateCapture(payload) {
     return this.request("PUT", "/remote-api/v1/capture", { body: payload });
   }
@@ -129,8 +153,9 @@ export class SkyNetClient {
     });
   }
 
-  getFlowDetail(id) {
-    return this.request("GET", `/remote-api/v1/flows/${encodeURIComponent(id)}`);
+  getFlowDetail(id, { decode = true } = {}) {
+    const suffix = decode ? "?decode=true" : "";
+    return this.request("GET", `/remote-api/v1/flows/${encodeURIComponent(id)}${suffix}`);
   }
 
   clearFlows() {
@@ -154,6 +179,37 @@ export class SkyNetClient {
       expectText: true,
       timeoutMs: 30_000
     });
+  }
+
+  importHar(harText, { replace = false, saveAs = "" } = {}) {
+    const qs = new URLSearchParams({ replace: replace ? "true" : "false" });
+    if (saveAs) qs.set("save_as", saveAs);
+    return this.request("POST", `/remote-api/v1/flows/import/har?${qs.toString()}`, {
+      body: harText,
+      timeoutMs: 30_000
+    });
+  }
+
+  listSessions() {
+    return this.request("GET", "/remote-api/v1/sessions");
+  }
+
+  saveSession(payload) {
+    return this.request("POST", "/remote-api/v1/sessions/save", { body: payload || {} });
+  }
+
+  updateSession(id, payload) {
+    return this.request("PUT", `/remote-api/v1/sessions/${encodeURIComponent(id)}`, { body: payload || {} });
+  }
+
+  loadSession(id, replace = true) {
+    return this.request("POST", `/remote-api/v1/sessions/${encodeURIComponent(id)}/load`, {
+      body: { replace: Boolean(replace) }
+    });
+  }
+
+  deleteSession(id) {
+    return this.request("DELETE", `/remote-api/v1/sessions/${encodeURIComponent(id)}`);
   }
 
   replay(payload) {

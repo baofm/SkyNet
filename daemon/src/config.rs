@@ -67,6 +67,68 @@ pub fn default_custom_ports() -> Vec<u16> {
     vec![80, 443, 8080, 8443]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamProxyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_proxy_scheme")]
+    pub scheme: String, // "http" | "socks5"
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_upstream_proxy_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+fn default_proxy_scheme() -> String {
+    "http".to_string()
+}
+
+fn default_upstream_proxy_port() -> u16 {
+    7890
+}
+
+impl Default for UpstreamProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scheme: default_proxy_scheme(),
+            host: String::new(),
+            port: default_upstream_proxy_port(),
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
+impl UpstreamProxyConfig {
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.host.trim().is_empty() && self.port > 0
+    }
+
+    pub fn normalized(mut self) -> Self {
+        let scheme = self.scheme.trim().to_ascii_lowercase();
+        self.scheme = match scheme.as_str() {
+            "socks5" | "socks5h" => "socks5".to_string(),
+            _ => "http".to_string(),
+        };
+        self.host = self.host.trim().to_string();
+        self.username = self.username.trim().to_string();
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostMapping {
+    pub host: String,
+    pub target: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CaptureConfig {
     pub capturing: bool,
@@ -76,6 +138,9 @@ pub struct CaptureConfig {
     pub block_quic: bool,
     pub port_mode: PortMode,
     pub custom_ports: Vec<u16>,
+    pub upstream_proxy: Option<UpstreamProxyConfig>,
+    pub host_mappings: Vec<HostMapping>,
+    pub ignore_upstream_tls_errors: bool,
 }
 
 impl Default for CaptureConfig {
@@ -88,6 +153,9 @@ impl Default for CaptureConfig {
             block_quic: true,
             port_mode: PortMode::Standard,
             custom_ports: default_custom_ports(),
+            upstream_proxy: None,
+            host_mappings: Vec::new(),
+            ignore_upstream_tls_errors: false,
         }
     }
 }
@@ -140,6 +208,65 @@ pub fn host_matches_bypass(host: &str, patterns: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Resolve custom host mapping (`host -> (target_host_or_ip, optional_port)`).
+/// Supports exact host, `*.domain.com` wildcards, and glob patterns.
+/// Target itself may optionally include `:port` (e.g. `127.0.0.1:8080` or `[::1]:8080`).
+pub fn resolve_host_mapping(host: &str, mappings: &[HostMapping]) -> Option<(String, Option<u16>)> {
+    let normalized = normalize_host(host);
+    if normalized.is_empty() {
+        return None;
+    }
+    for entry in mappings {
+        let pat = normalize_host(&entry.host);
+        if pat.is_empty() {
+            continue;
+        }
+        let matched = if pat == "*" {
+            true
+        } else if let Some(suffix) = pat.strip_prefix("*.") {
+            normalized == suffix || normalized.ends_with(&format!(".{suffix}"))
+        } else if pat.contains('*') {
+            wildcard_match(&pat, &normalized)
+        } else {
+            normalized == pat
+        };
+        if !matched {
+            continue;
+        }
+        let raw_target = entry.target.trim();
+        if raw_target.is_empty() {
+            continue;
+        }
+        let (target_host, embedded_port) = split_target_host_port(raw_target);
+        if target_host.is_empty() {
+            continue;
+        }
+        return Some((target_host, entry.port.or(embedded_port)));
+    }
+    None
+}
+
+fn split_target_host_port(raw: &str) -> (String, Option<u16>) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let ip = rest[..end].to_string();
+            let port = rest[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok());
+            return (ip, port);
+        }
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if !h.contains(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return (h.trim().to_string(), Some(port));
+            }
+        }
+    }
+    (trimmed.to_string(), None)
 }
 
 /// Match a URL against a substring or wildcard (`*`) pattern (case-insensitive).
@@ -214,5 +341,40 @@ mod tests {
 
         assert!(host_matches_bypass("api-v2.internal.net", &patterns));
         assert!(!host_matches_bypass("web-v2.internal.net", &patterns));
+    }
+
+    #[test]
+    fn test_resolve_host_mapping() {
+        let mappings = vec![
+            HostMapping {
+                host: "api.example.com".to_string(),
+                target: "192.168.1.50:8443".to_string(),
+                port: None,
+            },
+            HostMapping {
+                host: "*.dev.local".to_string(),
+                target: "127.0.0.1".to_string(),
+                port: Some(9000),
+            },
+            HostMapping {
+                host: "ipv6.test".to_string(),
+                target: "[::1]:8080".to_string(),
+                port: None,
+            },
+        ];
+
+        assert_eq!(
+            resolve_host_mapping("API.EXAMPLE.COM:443", &mappings),
+            Some(("192.168.1.50".to_string(), Some(8443)))
+        );
+        assert_eq!(
+            resolve_host_mapping("pay.dev.local", &mappings),
+            Some(("127.0.0.1".to_string(), Some(9000)))
+        );
+        assert_eq!(
+            resolve_host_mapping("ipv6.test", &mappings),
+            Some(("::1".to_string(), Some(8080)))
+        );
+        assert_eq!(resolve_host_mapping("other.example.com", &mappings), None);
     }
 }

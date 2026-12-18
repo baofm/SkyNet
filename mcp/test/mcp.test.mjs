@@ -43,11 +43,23 @@ function createMockPhone({ deviceId, deviceName, pairingCode, apps, flows, detai
   let rewriteRules = [];
   let breakpointRules = [];
   let nextRuleId = 1;
+  let networkConfig = {
+    upstreamProxy: { enabled: false, scheme: "http", host: "", port: 7890, username: "", password: "" },
+    hostMappings: [],
+    hostMappingsText: "",
+    ignoreUpstreamTlsErrors: false
+  };
+  let autoBypassHosts = ["pinned.example.com"];
+  const annotations = new Map();
+  let sessions = [];
+  let nextSessionId = 1;
   const recorded = {
     lastFilter: null,
     lastReplay: null,
     lastResolve: null,
     lastCaptureUpdate: null,
+    lastNetworkUpdate: null,
+    lastImportedHar: null,
     cleared: 0
   };
 
@@ -100,6 +112,80 @@ function createMockPhone({ deviceId, deviceName, pairingCode, apps, flows, detai
         capture = { ...capture, ...jsonBody };
         return send(200, capture);
       }
+      if (path === "/remote-api/v1/network" && req.method === "GET") {
+        return send(200, networkConfig);
+      }
+      if (path === "/remote-api/v1/network" && req.method === "PUT") {
+        recorded.lastNetworkUpdate = jsonBody;
+        networkConfig = { ...networkConfig, ...jsonBody };
+        return send(200, networkConfig);
+      }
+      if (path === "/remote-api/v1/diagnostics" && req.method === "GET") {
+        return send(200, {
+          daemonOnline: true,
+          daemonVersion: "0.1.0",
+          capturing: capture.capturing,
+          rootAvailable: true,
+          lsposedActive: true,
+          caInfo: { exists: true, subject_hash_name: "a1b2c3d4.0", sha256_fingerprint: "AA:BB" },
+          caSystemReady: true,
+          caSystemDetails: "ok",
+          autoBypassHosts,
+          protobufSchemaFiles: 2,
+          activeSessions: 1
+        });
+      }
+      if (path === "/remote-api/v1/bypass/auto" && req.method === "DELETE") {
+        const cleared = autoBypassHosts.length;
+        autoBypassHosts = [];
+        return send(200, { ok: true, cleared });
+      }
+      if (path === "/remote-api/v1/annotations" && req.method === "PUT") {
+        annotations.set(`${jsonBody.id}:${jsonBody.timestampMs}`, jsonBody);
+        return send(200, jsonBody);
+      }
+      if (path === "/remote-api/v1/sessions" && req.method === "GET") {
+        return send(200, { sessions });
+      }
+      if (path === "/remote-api/v1/sessions/save" && req.method === "POST") {
+        const s = {
+          id: `sess_${nextSessionId++}`,
+          name: jsonBody?.name || "auto",
+          note: jsonBody?.note || "",
+          created_at_ms: Date.now(),
+          updated_at_ms: Date.now(),
+          flow_count: flows.length,
+          size_bytes: 512,
+          source: "capture"
+        };
+        sessions.unshift(s);
+        return send(200, s);
+      }
+      if (path.startsWith("/remote-api/v1/sessions/") && path.endsWith("/load") && req.method === "POST") {
+        const id = path.split("/")[4];
+        const s = sessions.find((x) => x.id === id);
+        if (!s) return send(404, { error: "not found" });
+        return send(200, { ok: true, loaded: s.flow_count, total: flows.length, session: s });
+      }
+      if (path.startsWith("/remote-api/v1/sessions/") && req.method === "PUT") {
+        const id = path.split("/").pop();
+        const s = sessions.find((x) => x.id === id);
+        if (!s) return send(404, { error: "not found" });
+        if (jsonBody?.name) s.name = jsonBody.name;
+        if (jsonBody?.note !== undefined) s.note = jsonBody.note;
+        return send(200, s);
+      }
+      if (path.startsWith("/remote-api/v1/sessions/") && req.method === "DELETE") {
+        const id = path.split("/").pop();
+        sessions = sessions.filter((x) => x.id !== id);
+        return send(200, { ok: true });
+      }
+      if (path === "/remote-api/v1/flows/import/har" && req.method === "POST") {
+        recorded.lastImportedHar = rawBody;
+        const parsed = JSON.parse(rawBody);
+        const count = (parsed?.log?.entries || []).length;
+        return send(200, { ok: true, imported: count, total: flows.length + count });
+      }
       if (path === "/remote-api/v1/apps" && req.method === "GET") {
         const inc = urlObj.searchParams.get("include_system") === "true";
         return send(200, { apps: inc ? apps : apps.filter((a) => !a.isSystem) });
@@ -122,7 +208,8 @@ function createMockPhone({ deviceId, deviceName, pairingCode, apps, flows, detai
             uid,
             appName: appMap.get(uid) || `uid:${uid}`,
             count
-          }))
+          })),
+          annotations: [...annotations.values()]
         });
       }
       if (path === "/remote-api/v1/flows" && req.method === "DELETE") {
@@ -144,7 +231,14 @@ function createMockPhone({ deviceId, deviceName, pairingCode, apps, flows, detai
         const id = Number(path.split("/").pop());
         const detail = details[id];
         if (!detail) return send(404, { error: "记录不存在" });
-        return send(200, detail);
+        const ann = annotations.get(`${detail.id}:${detail.timestamp_ms || 0}`);
+        return send(200, {
+          ...detail,
+          ...(ann ? { marker: ann.marker, comment: ann.comment } : {}),
+          ...(urlObj.searchParams.get("decode") === "true" && detail.decoded_res_preview
+            ? { decoded_res_preview: detail.decoded_res_preview }
+            : {})
+        });
       }
       if (path === "/remote-api/v1/replay" && req.method === "POST") {
         recorded.lastReplay = jsonBody;
@@ -532,11 +626,16 @@ test("full stdio MCP E2E across two mock phones (read-only, fault isolation, wri
     const toolList = await ro.request("tools/list");
     const names = new Set(toolList.result.tools.map((t) => t.name));
     assert.ok(names.has("pair_device"));
+    assert.ok(names.has("get_diagnostics"));
+    assert.ok(names.has("list_sessions"));
     assert.ok(names.has("search_flows"));
     assert.ok(names.has("get_flow_detail"));
     assert.ok(names.has("diff_flows"));
     assert.ok(!names.has("replay_request"));
     assert.ok(!names.has("set_capture"));
+    assert.ok(!names.has("configure_network"));
+    assert.ok(!names.has("manage_session"));
+    assert.ok(!names.has("import_har"));
     assert.ok(!names.has("clear_flows"));
 
     // Bad pairing code
@@ -615,6 +714,12 @@ test("full stdio MCP E2E across two mock phones (read-only, fault isolation, wri
     assert.match(pendingBp.url, /token=\[REDACTED\]/);
     assert.ok(!pendingBp.body_text.includes("hidden"));
 
+    // get_diagnostics reports CA/LSPosed/auto_bypass
+    const diag = await ro.callTool("get_diagnostics", { device: "A" });
+    assert.equal(diag.isError, false);
+    assert.equal(diag.data.devices[0].caSystemReady, true);
+    assert.deepEqual(diag.data.devices[0].autoBypassHosts, ["pinned.example.com"]);
+
     // export_har refuses redact=false and sanitizes traversal filename
     const harDenied = await ro.callTool("export_har", { redact: false });
     assert.equal(harDenied.isError, true);
@@ -664,6 +769,10 @@ test("full stdio MCP E2E across two mock phones (read-only, fault isolation, wri
     const names = new Set(toolList.result.tools.map((t) => t.name));
     assert.ok(names.has("replay_request"));
     assert.ok(names.has("set_capture"));
+    assert.ok(names.has("configure_network"));
+    assert.ok(names.has("annotate_flow"));
+    assert.ok(names.has("manage_session"));
+    assert.ok(names.has("import_har"));
     assert.ok(names.has("manage_rewrite_rule"));
     assert.ok(names.has("manage_breakpoint"));
     assert.ok(names.has("clear_flows"));
@@ -725,6 +834,46 @@ test("full stdio MCP E2E across two mock phones (read-only, fault isolation, wri
     assert.equal(phoneA.recorded.lastResolve.status, 200);
     assert.ok(phoneA.recorded.lastResolve.headers.some(([k]) => k === "x-keep"));
     assert.match(phoneA.recorded.lastResolve.body_text, /hidden/);
+
+    // configure_network (upstream proxy + Hosts + ignore TLS + clear auto-bypass)
+    const netRes = await rw.callTool("configure_network", {
+      device: "A",
+      upstream_proxy: { enabled: true, scheme: "socks5", host: "127.0.0.1", port: 1080, username: "u", password: "secret-proxy-pw" },
+      host_mappings: [{ host: "*.dev.local", target: "127.0.0.1", port: 8443 }],
+      ignore_upstream_tls_errors: true,
+      clear_auto_bypass: true
+    });
+    assert.equal(netRes.isError, false);
+    assert.equal(netRes.data.network_config.upstreamProxy.password, "[REDACTED]");
+    assert.equal(netRes.data.auto_bypass_cleared.cleared, 1);
+
+    // annotate_flow syncs marker & comment
+    const annRes = await rw.callTool("annotate_flow", {
+      device: "A",
+      flow_id: 101,
+      marked: true,
+      comment: "login sample"
+    });
+    assert.equal(annRes.isError, false);
+    const annDetail = await rw.callTool("get_flow_detail", { device: "A", flow_id: 101 });
+    assert.equal(annDetail.data.marker, ":star:");
+    assert.equal(annDetail.data.comment, "login sample");
+
+    // manage_session save / list / rename / load / delete + import_har
+    const savedSess = await rw.callTool("manage_session", { device: "A", action: "save", name: "QA Run", note: "v1" });
+    assert.equal(savedSess.isError, false);
+    const sessId = savedSess.data.session.id;
+    const renamedSess = await rw.callTool("manage_session", { device: "A", action: "rename", session_id: sessId, name: "QA Run 2" });
+    assert.equal(renamedSess.data.session.name, "QA Run 2");
+    const loadedSess = await rw.callTool("manage_session", { device: "A", action: "load", session_id: sessId, replace: true });
+    assert.equal(loadedSess.data.ok, true);
+    const delSess = await rw.callTool("manage_session", { device: "A", action: "delete", session_id: sessId });
+    assert.equal(delSess.data.ok, true);
+
+    const harPath = join(exportDir, "escape-attempt.har");
+    const importedHar = await rw.callTool("import_har", { device: "A", file_path: harPath, replace: true });
+    assert.equal(importedHar.isError, false);
+    assert.equal(importedHar.data.imported, 3);
 
     // clear_flows requires confirm: true
     const deniedClear = await rw.callTool("clear_flows", { device: "A", confirm: false });

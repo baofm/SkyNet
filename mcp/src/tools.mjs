@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { clientFor, SkyNetClient } from "./client.mjs";
 import { displayName, normalizeAddress } from "./store.mjs";
@@ -79,6 +79,7 @@ function buildFilterRequest(args) {
     invertMatch: Boolean(args.invert_match),
     hideAssets: Boolean(args.hide_assets),
     onlyRewritten: Boolean(args.only_rewritten),
+    onlyMarked: Boolean(args.only_marked),
     methods: Array.isArray(args.methods) ? args.methods.map((m) => String(m).toUpperCase()).filter(Boolean) : [],
     statusGroups: Array.isArray(args.status_groups)
       ? args.status_groups.map((s) => String(s).toLowerCase()).filter(Boolean)
@@ -95,7 +96,7 @@ function buildFilterRequest(args) {
   };
 }
 
-function formatFlowSummary(flow, device, appNameMap, redact) {
+function formatFlowSummary(flow, device, appNameMap, redact, annotation = null) {
   const item = {
     device_id: device.deviceId,
     device_name: displayName(device),
@@ -118,6 +119,8 @@ function formatFlowSummary(flow, device, appNameMap, redact) {
   if (flow.rewritten) item.rewritten = true;
   if (flow.matched_rule) item.matched_rule = flow.matched_rule;
   if (flow.ws_frame_count) item.ws_frame_count = flow.ws_frame_count;
+  if (annotation?.marker) item.marker = annotation.marker;
+  if (annotation?.comment) item.comment = annotation.comment;
   return item;
 }
 
@@ -403,6 +406,60 @@ export function registerTools(server, { store, config }) {
 
   server.registerTool(
     {
+      name: "get_diagnostics",
+      description:
+        "获取设备抓包环境诊断（Root、Daemon 版本、CA 证书指纹与系统信任安装状态、LSPosed 激活状态、Protobuf 协议文件数、自动放行域名列表与当前上游网络配置），用于排查为什么抓不到包或 HTTPS 解密失败。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          device: { type: "string", description: '设备 ID/别名/名称，省略或传 "all" 查询全部设备' },
+          include_secrets: { type: "boolean", description: "是否返回上游代理密码原文（需 --allow-secrets）", default: false }
+        },
+        additionalProperties: false
+      },
+      annotations: READ_ONLY
+    },
+    async (args) => {
+      const redact = shouldRedact(args, config);
+      const devices = store.resolveMany(args.device);
+      const items = [];
+      const errors = [];
+      await Promise.all(
+        devices.map(async (dev) => {
+          const client = clientFor(dev, config.timeoutMs);
+          try {
+            const [diag, net] = await Promise.all([
+              client.getDiagnostics(),
+              client.getNetworkConfig().catch(() => null)
+            ]);
+            let safeNet = net;
+            if (safeNet?.upstreamProxy && redact && safeNet.upstreamProxy.password) {
+              safeNet = {
+                ...safeNet,
+                upstreamProxy: { ...safeNet.upstreamProxy, password: "[REDACTED]" }
+              };
+            }
+            items.push({
+              device_id: dev.deviceId,
+              device_name: displayName(dev),
+              address: dev.address,
+              ...diag,
+              ...(safeNet ? { network_config: safeNet } : {})
+            });
+          } catch (err) {
+            errors.push(formatDeviceError(dev, err));
+          }
+        })
+      );
+      if (!items.length && errors.length) {
+        throw new Error(errors.map((e) => e.error).join(" | "));
+      }
+      return { devices: items, ...(errors.length ? { errors } : {}) };
+    }
+  );
+
+  server.registerTool(
+    {
       name: "list_apps",
       description: "查询手机已安装应用（用于查找 UID 或包名以过滤或配置抓包范围）。支持关键字筛选与分页限制。",
       inputSchema: {
@@ -593,6 +650,7 @@ export function registerTools(server, { store, config }) {
           invert_match: { type: "boolean", default: false },
           hide_assets: { type: "boolean", description: "隐藏图片/JS/CSS/字体", default: false },
           only_rewritten: { type: "boolean", default: false },
+          only_marked: { type: "boolean", description: "仅返回已星标的流量", default: false },
           methods: { type: "array", items: { type: "string" } },
           status_groups: {
             type: "array",
@@ -654,6 +712,7 @@ export function registerTools(server, { store, config }) {
           try {
             const res = await clientFor(dev, config.timeoutMs).filterFlows(filterReq);
             const appMap = new Map((res.capturedApps || []).map((a) => [a.uid, a.appName]));
+            const annMap = new Map((res.annotations || []).map((a) => [`${a.id}:${a.timestampMs}`, a]));
             totalStored += res.total ?? 0;
             if (res.syntaxWarning) warnings.push({ device: displayName(dev), warning: res.syntaxWarning });
             for (const h of res.topHosts || []) {
@@ -662,7 +721,8 @@ export function registerTools(server, { store, config }) {
             for (const f of res.flows || []) {
               if (cutoff > 0 && (f.timestamp_ms || 0) <= cutoff) continue;
               if (sinceId !== null && Number.isFinite(sinceId) && f.id <= sinceId) continue;
-              merged.push(formatFlowSummary(f, dev, appMap, redact));
+              const ann = annMap.get(`${f.id}:${f.timestamp_ms || 0}`) || null;
+              merged.push(formatFlowSummary(f, dev, appMap, redact, ann));
             }
           } catch (err) {
             errors.push(formatDeviceError(dev, err));
@@ -735,7 +795,7 @@ export function registerTools(server, { store, config }) {
     async (args) => {
       const redact = shouldRedact(args, config);
       const dev = store.resolveSingle(args.device);
-      const flow = await clientFor(dev, config.timeoutMs).getFlowDetail(args.flow_id);
+      const flow = await clientFor(dev, config.timeoutMs).getFlowDetail(args.flow_id, { decode: true });
       const section = args.section || "all";
       const maxChars = clampInt(args.max_body_chars, 8000, 200, 100_000);
       const offset = clampInt(args.body_offset, 0, 0, 10_000_000);
@@ -769,6 +829,8 @@ export function registerTools(server, { store, config }) {
       if (flow.error) out.error = flow.error;
       if (flow.rewritten) out.rewritten = true;
       if (flow.matched_rule) out.matched_rule = flow.matched_rule;
+      if (flow.marker) out.marker = flow.marker;
+      if (flow.comment) out.comment = flow.comment;
 
       if (section === "all" || section === "headers" || section === "request") {
         out.req_headers = redact ? redactHeaders(flow.req_headers) : flow.req_headers || [];
@@ -777,13 +839,16 @@ export function registerTools(server, { store, config }) {
         out.res_headers = redact ? redactHeaders(flow.res_headers) : flow.res_headers || [];
       }
       if (section === "all" || section === "request") {
+        const decReq = flow.decoded_req_preview;
+        const reqText = decReq?.json ? decReq.json : flow.req_body_text;
+        const reqEffectiveCt = decReq?.json ? "application/json" : reqCt;
         out.req_body = formatBodySection({
-          text: flow.req_body_text,
+          text: reqText,
           base64: flow.req_body_base64,
-          isBinary: flow.req_is_binary,
+          isBinary: flow.req_is_binary && !decReq?.json,
           sizeBytes: flow.req_size,
           textTruncated: flow.req_text_truncated,
-          contentType: reqCt,
+          contentType: reqEffectiveCt,
           redact,
           opts: {
             offset: section === "request" ? offset : 0,
@@ -792,18 +857,29 @@ export function registerTools(server, { store, config }) {
             jsonPath: section === "request" ? jsonPath : ""
           }
         });
+        if (decReq?.format) {
+          out.req_body.decoded_format = decReq.format;
+          if (decReq.note) out.req_body.decoded_note = decReq.note;
+        }
       }
       if (section === "all" || section === "response") {
+        const decRes = flow.decoded_res_preview;
+        const resText = decRes?.json ? decRes.json : flow.res_body_text;
+        const resEffectiveCt = decRes?.json ? "application/json" : resCt;
         out.res_body = formatBodySection({
-          text: flow.res_body_text,
+          text: resText,
           base64: flow.res_body_base64,
-          isBinary: flow.res_is_binary,
+          isBinary: flow.res_is_binary && !decRes?.json,
           sizeBytes: flow.res_size,
           textTruncated: flow.res_text_truncated,
-          contentType: resCt,
+          contentType: resEffectiveCt,
           redact,
           opts: { offset, maxChars, grep, jsonPath }
         });
+        if (decRes?.format) {
+          out.res_body.decoded_format = decRes.format;
+          if (decRes.note) out.res_body.decoded_note = decRes.note;
+        }
       }
       if ((section === "all" && wsFrames.length > 0) || section === "websocket") {
         const wsOffset = clampInt(args.ws_offset, 0, 0, 1_000_000);
@@ -948,6 +1024,44 @@ export function registerTools(server, { store, config }) {
         throw new Error(errors.map((e) => e.error).join(" | "));
       }
       return { redacted: redact, devices: results, ...(errors.length ? { errors } : {}) };
+    }
+  );
+
+  server.registerTool(
+    {
+      name: "list_sessions",
+      description: "列出手机上已归档的历史抓包会话（名称、备注、条数、体积与时间）。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          device: { type: "string", description: '设备 ID/别名/名称，省略或传 "all" 查询全部设备' }
+        },
+        additionalProperties: false
+      },
+      annotations: READ_ONLY
+    },
+    async (args) => {
+      const devices = store.resolveMany(args.device);
+      const items = [];
+      const errors = [];
+      await Promise.all(
+        devices.map(async (dev) => {
+          try {
+            const res = await clientFor(dev, config.timeoutMs).listSessions();
+            items.push({
+              device_id: dev.deviceId,
+              device_name: displayName(dev),
+              sessions: res.sessions || []
+            });
+          } catch (err) {
+            errors.push(formatDeviceError(dev, err));
+          }
+        })
+      );
+      if (!items.length && errors.length) {
+        throw new Error(errors.map((e) => e.error).join(" | "));
+      }
+      return { devices: items, ...(errors.length ? { errors } : {}) };
     }
   );
 
@@ -1341,6 +1455,181 @@ export function registerTools(server, { store, config }) {
           headers: args.headers !== undefined ? toHeaderPairs(args.headers) : orig?.headers ?? [],
           body_text: args.body_text !== undefined ? args.body_text : orig?.body_text ?? ""
         });
+      }
+    );
+
+    server.registerTool(
+      {
+        name: "configure_network",
+        description:
+          "配置上游代理（HTTP CONNECT / SOCKS5）、自定义 Hosts 映射、忽略上游自签名 TLS 证书，或清除自动放行域名（需 --enable-write）。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            device: { type: "string" },
+            upstream_proxy: {
+              type: "object",
+              properties: {
+                enabled: { type: "boolean" },
+                scheme: { type: "string", enum: ["http", "socks5"] },
+                host: { type: "string" },
+                port: { type: "integer" },
+                username: { type: "string" },
+                password: { type: "string" }
+              },
+              additionalProperties: false
+            },
+            host_mappings: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  host: { type: "string" },
+                  target: { type: "string" },
+                  port: { type: "integer" }
+                },
+                required: ["host", "target"],
+                additionalProperties: false
+              }
+            },
+            host_mappings_text: { type: "string" },
+            ignore_upstream_tls_errors: { type: "boolean" },
+            clear_auto_bypass: { type: "boolean", description: "清除本次会话因证书拒绝自动放行的域名列表" }
+          },
+          additionalProperties: false
+        },
+        annotations: MUTATING
+      },
+      async (args) => {
+        const dev = store.resolveSingle(args.device);
+        const client = clientFor(dev, config.timeoutMs);
+        let clearedAutoBypass = null;
+        if (args.clear_auto_bypass) {
+          clearedAutoBypass = await client.clearAutoBypass();
+        }
+        const netPayload = {};
+        if (args.upstream_proxy !== undefined) netPayload.upstreamProxy = args.upstream_proxy;
+        if (args.host_mappings !== undefined) netPayload.hostMappings = args.host_mappings;
+        if (args.host_mappings_text !== undefined) netPayload.hostMappingsText = args.host_mappings_text;
+        if (args.ignore_upstream_tls_errors !== undefined) {
+          netPayload.ignoreUpstreamTlsErrors = Boolean(args.ignore_upstream_tls_errors);
+        }
+        const updated = Object.keys(netPayload).length ? await client.updateNetworkConfig(netPayload) : await client.getNetworkConfig();
+        const safe = updated?.upstreamProxy?.password
+          ? { ...updated, upstreamProxy: { ...updated.upstreamProxy, password: "[REDACTED]" } }
+          : updated;
+        return {
+          device_id: dev.deviceId,
+          device_name: displayName(dev),
+          network_config: safe,
+          ...(clearedAutoBypass ? { auto_bypass_cleared: clearedAutoBypass } : {})
+        };
+      }
+    );
+
+    server.registerTool(
+      {
+        name: "annotate_flow",
+        description: "为指定流量添加或清除星标与备注（实时同步到手机 App 与 Web 控制台，需 --enable-write）。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            device: { type: "string" },
+            flow_id: { type: "integer" },
+            marked: { type: "boolean", default: false },
+            comment: { type: "string", default: "" }
+          },
+          required: ["flow_id"],
+          additionalProperties: false
+        },
+        annotations: MUTATING
+      },
+      async (args) => {
+        const dev = store.resolveSingle(args.device);
+        const client = clientFor(dev, config.timeoutMs);
+        const detail = await client.getFlowDetail(args.flow_id, { decode: false });
+        const saved = await client.setAnnotation({
+          id: detail.id,
+          timestampMs: detail.timestamp_ms || 0,
+          marker: args.marked ? ":star:" : "",
+          comment: String(args.comment || "").trim()
+        });
+        return { device_id: dev.deviceId, device_name: displayName(dev), annotation: saved };
+      }
+    );
+
+    server.registerTool(
+      {
+        name: "manage_session",
+        description: "归档当前抓包会话、加载历史会话、重命名/修改备注或删除历史会话（需 --enable-write）。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            device: { type: "string" },
+            action: { type: "string", enum: ["save", "load", "rename", "delete"] },
+            session_id: { type: "string", description: "load / rename / delete 必填" },
+            name: { type: "string", description: "save / rename 会话名称" },
+            note: { type: "string", description: "save / rename 备注" },
+            replace: { type: "boolean", description: "load 时是否替换当前流量列表（默认 true）", default: true }
+          },
+          required: ["action"],
+          additionalProperties: false
+        },
+        annotations: MUTATING
+      },
+      async (args) => {
+        const dev = store.resolveSingle(args.device);
+        const client = clientFor(dev, config.timeoutMs);
+        if (args.action === "save") {
+          const saved = await client.saveSession({ name: args.name || null, note: args.note || null });
+          return { device_id: dev.deviceId, device_name: displayName(dev), session: saved };
+        }
+        if (!args.session_id) throw new Error(`${args.action} 需要 session_id`);
+        if (args.action === "load") {
+          const loaded = await client.loadSession(args.session_id, args.replace !== false);
+          return { device_id: dev.deviceId, device_name: displayName(dev), ...loaded };
+        }
+        if (args.action === "rename") {
+          const updated = await client.updateSession(args.session_id, {
+            name: args.name || null,
+            note: args.note ?? null
+          });
+          return { device_id: dev.deviceId, device_name: displayName(dev), session: updated };
+        }
+        const del = await client.deleteSession(args.session_id);
+        return { device_id: dev.deviceId, device_name: displayName(dev), ...del };
+      }
+    );
+
+    server.registerTool(
+      {
+        name: "import_har",
+        description: "从本地 HAR 1.2 文件导入抓包记录到目标手机，导入后可直接用 search_flows / get_flow_detail / diff_flows 分析（需 --enable-write）。",
+        inputSchema: {
+          type: "object",
+          properties: {
+            device: { type: "string" },
+            file_path: { type: "string", description: "本地 .har 文件路径（最大 24 MiB）" },
+            replace: { type: "boolean", description: "是否替换目标设备当前流量列表（默认 true）", default: true },
+            save_as: { type: "string", description: "可选：同时归档为指定名称的历史会话" }
+          },
+          required: ["file_path"],
+          additionalProperties: false
+        },
+        annotations: MUTATING
+      },
+      async (args) => {
+        const dev = store.resolveSingle(args.device);
+        const p = String(args.file_path || "").trim();
+        if (!p) throw new Error("file_path 不能为空");
+        const st = statSync(p);
+        if (st.size > 24 * 1024 * 1024) throw new Error("HAR 文件不能超过 24 MiB");
+        const harText = readFileSync(p, "utf8");
+        const res = await clientFor(dev, config.timeoutMs).importHar(harText, {
+          replace: args.replace !== false,
+          saveAs: args.save_as ? String(args.save_as).trim() : ""
+        });
+        return { device_id: dev.deviceId, device_name: displayName(dev), ...res };
       }
     );
 

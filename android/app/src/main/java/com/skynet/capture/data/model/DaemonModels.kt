@@ -16,7 +16,40 @@ data class HealthResponse(
     @SerialName("target_uids") val targetUids: List<Int> = emptyList(),
     @SerialName("port_mode") val portMode: String = "standard",
     @SerialName("custom_ports") val customPorts: List<Int> = listOf(80, 443, 8080, 8443),
-    @SerialName("pending_breakpoints") val pendingBreakpoints: Int = 0
+    @SerialName("pending_breakpoints") val pendingBreakpoints: Int = 0,
+    @SerialName("upstream_proxy_enabled") val upstreamProxyEnabled: Boolean = false,
+    @SerialName("host_mappings_count") val hostMappingsCount: Int = 0,
+    @SerialName("ignore_upstream_tls_errors") val ignoreUpstreamTlsErrors: Boolean = false,
+    @SerialName("auto_bypass_count") val autoBypassCount: Int = 0
+)
+
+@Serializable
+data class UpstreamProxyConfig(
+    val enabled: Boolean = false,
+    val scheme: String = "http",
+    val host: String = "",
+    val port: Int = 7890,
+    val username: String = "",
+    val password: String = ""
+)
+
+@Serializable
+data class HostMapping(
+    val host: String = "",
+    val target: String = "",
+    val port: Int? = null
+)
+
+@Serializable
+data class NetworkConfig(
+    @SerialName("upstream_proxy") val upstreamProxy: UpstreamProxyConfig? = null,
+    @SerialName("host_mappings") val hostMappings: List<HostMapping> = emptyList(),
+    @SerialName("ignore_upstream_tls_errors") val ignoreUpstreamTlsErrors: Boolean = false
+)
+
+@Serializable
+data class AutoBypassResponse(
+    val hosts: List<String> = emptyList()
 )
 
 @Serializable
@@ -26,7 +59,10 @@ data class CaptureStartRequest(
     @SerialName("bypass_hosts") val bypassHosts: List<String> = emptyList(),
     @SerialName("block_quic") val blockQuic: Boolean = true,
     @SerialName("port_mode") val portMode: String = "standard",
-    @SerialName("custom_ports") val customPorts: List<Int> = listOf(80, 443, 8080, 8443)
+    @SerialName("custom_ports") val customPorts: List<Int> = listOf(80, 443, 8080, 8443),
+    @SerialName("upstream_proxy") val upstreamProxy: UpstreamProxyConfig? = null,
+    @SerialName("host_mappings") val hostMappings: List<HostMapping>? = null,
+    @SerialName("ignore_upstream_tls_errors") val ignoreUpstreamTlsErrors: Boolean? = null
 )
 
 @Serializable
@@ -271,4 +307,50 @@ data class ResolveBreakpointRequest(
     val status: Int = 200,
     val headers: List<List<String>> = emptyList(),
     @SerialName("body_text") val bodyText: String = ""
+)
+
+// ---- v1.2 Sessions & HAR Import ----
+
+@Serializable
+data class SessionMeta(
+    val id: String = "",
+    val name: String = "",
+    val note: String = "",
+    @SerialName("created_at_ms") val createdAtMs: Long = 0L,
+    @SerialName("updated_at_ms") val updatedAtMs: Long = 0L,
+    @SerialName("flow_count") val flowCount: Int = 0,
+    @SerialName("size_bytes") val sizeBytes: Long = 0L,
+    val source: String = "capture"
+)
+
+@Serializable
+data class SessionsResponse(
+    val sessions: List<SessionMeta> = emptyList()
+)
+
+@Serializable
+data class SaveSessionRequest(
+    val name: String? = null,
+    val note: String? = null
+)
+
+@Serializable
+data class LoadSessionRequest(
+    val replace: Boolean = true
+)
+
+@Serializable
+data class LoadSessionResponse(
+    val ok: Boolean = false,
+    val loaded: Int = 0,
+    val total: Int = 0,
+    val session: SessionMeta? = null
+)
+
+@Serializable
+data class ImportHarResponse(
+    val ok: Boolean = false,
+    val imported: Int = 0,
+    val total: Int = 0,
+    val session: SessionMeta? = null
 )

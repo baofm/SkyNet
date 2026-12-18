@@ -1,5 +1,6 @@
 package com.skynet.capture.data.api
 
+import com.skynet.capture.data.model.AutoBypassResponse
 import com.skynet.capture.data.model.BreakpointRule
 import com.skynet.capture.data.model.BreakpointRulesResponse
 import com.skynet.capture.data.model.CaInfo
@@ -14,6 +15,10 @@ import com.skynet.capture.data.model.FlowDetail
 import com.skynet.capture.data.model.FlowRef
 import com.skynet.capture.data.model.FlowsResponse
 import com.skynet.capture.data.model.HealthResponse
+import com.skynet.capture.data.model.ImportHarResponse
+import com.skynet.capture.data.model.LoadSessionRequest
+import com.skynet.capture.data.model.LoadSessionResponse
+import com.skynet.capture.data.model.NetworkConfig
 import com.skynet.capture.data.model.OkResponse
 import com.skynet.capture.data.model.PendingBreakpointsResponse
 import com.skynet.capture.data.model.ReplayRequest
@@ -21,6 +26,9 @@ import com.skynet.capture.data.model.ReplayResponse
 import com.skynet.capture.data.model.ResolveBreakpointRequest
 import com.skynet.capture.data.model.RewriteRule
 import com.skynet.capture.data.model.RewriteRulesResponse
+import com.skynet.capture.data.model.SaveSessionRequest
+import com.skynet.capture.data.model.SessionMeta
+import com.skynet.capture.data.model.SessionsResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -60,6 +68,15 @@ class DaemonApiClient(
     }
 
     suspend fun getHealth(): Result<HealthResponse> = executeGet("/api/health")
+
+    suspend fun getNetworkConfig(): Result<NetworkConfig> = executeGet("/api/network")
+
+    suspend fun updateNetworkConfig(config: NetworkConfig): Result<NetworkConfig> =
+        executePut("/api/network", json.encodeToString(config))
+
+    suspend fun getAutoBypassHosts(): Result<AutoBypassResponse> = executeGet("/api/bypass/auto")
+
+    suspend fun clearAutoBypassHosts(): Result<ClearFlowsResponse> = executeDelete("/api/bypass/auto")
 
     suspend fun startCapture(request: CaptureStartRequest): Result<CaptureStartResponse> =
         executePost("/api/capture/start", json.encodeToString(request))
@@ -192,6 +209,34 @@ class DaemonApiClient(
     ): Result<OkResponse> =
         executePost("/api/breakpoints/pending/$id/resolve", json.encodeToString(request))
 
+    suspend fun getSessions(): Result<SessionsResponse> = executeGet("/api/sessions")
+
+    suspend fun saveSession(request: SaveSessionRequest): Result<SessionMeta> =
+        executePost("/api/sessions/save", json.encodeToString(request))
+
+    suspend fun updateSession(id: String, request: SaveSessionRequest): Result<SessionMeta> =
+        executePut("/api/sessions/$id", json.encodeToString(request))
+
+    suspend fun loadSession(id: String, replace: Boolean = true): Result<LoadSessionResponse> =
+        executePost("/api/sessions/$id/load", json.encodeToString(LoadSessionRequest(replace)))
+
+    suspend fun deleteSession(id: String): Result<OkResponse> =
+        executeDelete("/api/sessions/$id")
+
+    suspend fun importHar(harJson: String, replace: Boolean = false, saveAs: String? = null): Result<ImportHarResponse> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val urlBuilder = "$baseUrl/api/flows/import/har".toHttpUrl().newBuilder()
+                    .addQueryParameter("replace", replace.toString())
+                if (!saveAs.isNullOrBlank()) urlBuilder.addQueryParameter("save_as", saveAs.trim())
+                val req = Request.Builder()
+                    .url(urlBuilder.build())
+                    .post(harJson.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                executeAndDecode<ImportHarResponse>(req)
+            }
+        }
+
     private suspend inline fun <reified T> executeGet(path: String): Result<T> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -209,6 +254,17 @@ class DaemonApiClient(
                 val req = Request.Builder()
                     .url("$baseUrl$path")
                     .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                executeAndDecode<T>(req)
+            }
+        }
+
+    private suspend inline fun <reified T> executePut(path: String, jsonBody: String): Result<T> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("$baseUrl$path")
+                    .put(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
                     .build()
                 executeAndDecode<T>(req)
             }

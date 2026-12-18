@@ -13,6 +13,7 @@ function createDefaultFilter() {
     invertMatch: false,
     hideAssets: false,
     onlyRewritten: false,
+    onlyMarked: false,
     methods: [],
     statusGroups: [],
     contentCategories: [],
@@ -64,6 +65,7 @@ const SYNTAX_HELP_ITEMS = [
   ["~q / ~s", "尚无响应 / 已有响应", "~s"],
   ["~http / ~websocket", "HTTP 请求 / WebSocket 会话", "~websocket"],
   ["~rw", "命中重写 / Mock 规则", "~rw"],
+  ["~marked / ~comment", "已星标 / 按备注搜索（与手机同步）", "~marked"],
   ["~dur >500", "按耗时过滤（支持 > >= < <=）", "~dur >500"],
   ["~size >50k", "按响应大小过滤（支持 b / k / m）", "~size >50k"],
   ["~app <名称>", "按应用名 / 包名 / UID 过滤", "~app "],
@@ -1847,6 +1849,7 @@ function hasActiveFilters(f = state.filter) {
     f.invertMatch ||
     f.hideAssets ||
     f.onlyRewritten ||
+    f.onlyMarked ||
     f.methods.length ||
     f.statusGroups.length ||
     f.contentCategories.length ||
@@ -1869,6 +1872,7 @@ function activeAdvancedFilterCount(f = state.filter) {
   if (f.invertMatch) n++;
   if (f.hideAssets) n++;
   if (f.onlyRewritten) n++;
+  if (f.onlyMarked) n++;
   if (f.methods.length) n++;
   if (f.statusGroups.length) n++;
   if (f.contentCategories.length) n++;
@@ -2147,6 +2151,8 @@ function openFlowContextMenu(event, flow) {
       <button class="ctx-item" id="ctx-switch-device">${icon("layers", "ico-sm")} 切换到单设备视图：${escapeHtml(ownerName)}</button>
     ` : ""}
     <div class="ctx-sep"></div>
+    <button class="ctx-item" id="ctx-toggle-mark">${icon("bookmark", "ico-sm")} ${flow._marker ? "取消星标" : "星标此请求"}</button>
+    <button class="ctx-item" id="ctx-edit-comment">${icon("code", "ico-sm")} 编辑备注</button>
     <button class="ctx-item" id="ctx-copy-url">${icon("copy", "ico-sm")} 复制 URL</button>
     <button class="ctx-item" id="ctx-inspect">${icon("search", "ico-sm")} 查看详情</button>
   `;
@@ -2188,6 +2194,14 @@ function openFlowContextMenu(event, flow) {
     closeContextMenu();
     switchDevice(ownerId, { forceMount: true });
   });
+  $("#ctx-toggle-mark", menu).onclick = () => {
+    closeContextMenu();
+    saveFlowAnnotation(flow, !flow._marker, flow._comment || "");
+  };
+  $("#ctx-edit-comment", menu).onclick = () => {
+    closeContextMenu();
+    openAnnotationModal(flow);
+  };
   $("#ctx-copy-url", menu).onclick = () => {
     closeContextMenu();
     copyText(flow.url || "", "已复制 URL");
@@ -2508,9 +2522,12 @@ function mountCapturePage() {
           <button class="btn btn-primary" id="btn-capture-toggle">
             ${icon("play", "ico-sm")} <span>开始抓包</span>
           </button>
-          <button class="config-pill-btn" id="btn-open-config" title="点击修改抓包配置">
+          <button class="config-pill-btn" id="btn-open-config" title="点击修改抓包、上游代理与 Hosts 配置">
             ${icon("settings", "ico-sm")}
             <span id="capture-config-summary">加载配置中…</span>
+          </button>
+          <button class="btn btn-sm" id="btn-open-diagnostics" title="查看证书、LSPosed 与自动放行域名诊断">
+            ${icon("shield", "ico-sm")} 诊断
           </button>
         `}
       </div>
@@ -2520,6 +2537,8 @@ function mountCapturePage() {
           <span>${state.pollingPaused ? "已暂停" : "实时"}</span>
         </button>
         <button class="btn btn-sm" id="btn-refresh-flows" title="立即刷新">${icon("refresh", "ico-sm")} 刷新</button>
+        ${agg ? "" : `<button class="btn btn-sm" id="btn-sessions" title="保存或加载历史抓包会话">${icon("bookmark", "ico-sm")} 会话</button>`}
+        ${agg ? "" : `<button class="btn btn-sm" id="btn-import-har" title="导入本地 .har 文件分析">${icon("plus", "ico-sm")} 导入 HAR</button>`}
         <button class="btn btn-sm" id="btn-export-har">${icon("download", "ico-sm")} 导出 HAR</button>
         <button class="btn btn-sm btn-danger" id="btn-clear-flows">${icon("trash", "ico-sm")} 清空</button>
       </div>
@@ -2587,6 +2606,7 @@ function mountCapturePage() {
         <span class="v-sep"></span>
         <button class="qchip c-warn" data-q-flag="slow">慢 ≥500ms</button>
         <button class="qchip c-indigo" data-q-flag="onlyRewritten">RW/Mock</button>
+        <button class="qchip c-warn" data-q-flag="onlyMarked" title="仅显示已星标的流量（与手机同步）">★ 星标</button>
       </div>
 
       <div class="active-filters-bar" id="active-filters-bar"></div>
@@ -2635,6 +2655,7 @@ function mountCapturePage() {
   } else {
     $("#btn-capture-toggle").onclick = captureToggle;
     $("#btn-open-config").onclick = openCaptureConfigModal;
+    $("#btn-open-diagnostics")?.addEventListener("click", openDiagnosticsModal);
   }
   $("#btn-pause-poll").onclick = () => {
     state.pollingPaused = !state.pollingPaused;
@@ -2643,6 +2664,8 @@ function mountCapturePage() {
     toast(state.pollingPaused ? "已暂停实时自动刷新" : "已恢复实时自动刷新");
   };
   $("#btn-refresh-flows").onclick = () => loadCapture(true);
+  $("#btn-sessions")?.addEventListener("click", openSessionsModal);
+  $("#btn-import-har")?.addEventListener("click", openImportHarModal);
   $("#btn-export-har").onclick = () => openExportHarModal();
   $("#btn-clear-flows").onclick = confirmClearFlows;
 
@@ -2685,6 +2708,8 @@ function mountCapturePage() {
       updateFilter({ hideAssets: !state.filter.hideAssets });
     } else if (btn.dataset.qFlag === "onlyRewritten") {
       updateFilter({ onlyRewritten: !state.filter.onlyRewritten });
+    } else if (btn.dataset.qFlag === "onlyMarked") {
+      updateFilter({ onlyMarked: !state.filter.onlyMarked });
     } else if (btn.dataset.qFlag === "slow") {
       updateFilter({ minDurationMs: state.filter.minDurationMs >= 500 ? 0 : 500 });
     } else if (btn.dataset.qCat) {
@@ -2961,6 +2986,7 @@ function updateFilterUi(syncQueryInput = false) {
     let active = false;
     if (btn.dataset.qFlag === "hideAssets") active = f.hideAssets;
     else if (btn.dataset.qFlag === "onlyRewritten") active = f.onlyRewritten;
+    else if (btn.dataset.qFlag === "onlyMarked") active = f.onlyMarked;
     else if (btn.dataset.qFlag === "slow") active = f.minDurationMs >= 500;
     else if (btn.dataset.qCat) active = f.contentCategories.includes(btn.dataset.qCat);
     else if (btn.dataset.qMethod) active = f.methods.includes(btn.dataset.qMethod);
@@ -3041,7 +3067,12 @@ function updateCaptureHeaderUi() {
     const appText = c.mode === "all" ? "全部应用" : `${(c.targetUids || []).length} 个应用`;
     const portText = c.portMode === "custom" ? `端口 ${(c.customPorts || []).slice(0, 3).join(",")}` : portModeLabel(c.portMode);
     const quicText = c.blockQuic ? "拦截 QUIC" : "放行 QUIC";
-    summary.innerHTML = `<strong>${escapeHtml(modeText)}</strong><span class="config-pill-sep">·</span><span>${escapeHtml(appText)}</span><span class="config-pill-sep">·</span><span>${escapeHtml(portText)}</span><span class="config-pill-sep">·</span><span>${escapeHtml(quicText)}</span>`;
+    const netBits = [];
+    if (c.upstreamProxyEnabled) netBits.push("上游代理");
+    if (c.hostMappingsCount > 0) netBits.push(`Hosts(${c.hostMappingsCount})`);
+    if (c.ignoreUpstreamTlsErrors) netBits.push("忽略上游TLS");
+    const netText = netBits.length ? `<span class="config-pill-sep">·</span><span style="color:var(--accent)">${escapeHtml(netBits.join(" / "))}</span>` : "";
+    summary.innerHTML = `<strong>${escapeHtml(modeText)}</strong><span class="config-pill-sep">·</span><span>${escapeHtml(appText)}</span><span class="config-pill-sep">·</span><span>${escapeHtml(portText)}</span><span class="config-pill-sep">·</span><span>${escapeHtml(quicText)}</span>${netText}`;
   }
 }
 
@@ -3115,6 +3146,8 @@ function updateFlowRows() {
         const displayUrl = flow.url || `${host}${path}`;
         const focusedDot = focusSet.has(host) ? `<span class="host-focused-mark" title="已聚焦域名"></span>` : "";
         const badges = [
+          flow._marker ? `<span class="micro-tag" style="background:rgba(251,191,36,.18);color:#f59e0b" title="${escapeHtml(flow._comment || "已星标")}">★</span>` : "",
+          flow._comment ? `<span class="micro-tag" title="${escapeHtml(flow._comment)}">${escapeHtml(flow._comment.slice(0, 12))}</span>` : "",
           flow.rewritten ? `<span class="micro-tag rewrite" title="命中规则：${escapeHtml(flow.matched_rule || "重写")}">重写</span>` : "",
           flow.ws_frame_count > 0 ? `<span class="micro-tag ws" title="WebSocket 帧数">WS·${flow.ws_frame_count}</span>` : "",
         ].join("");
@@ -3181,7 +3214,7 @@ async function selectFlow(id, deviceId = state.deviceId) {
 
   const dev = findDevice(ownerId) || getCurrentDevice();
   try {
-    const detail = await apiForDevice(dev, `/flows/${id}`);
+    const detail = await apiForDevice(dev, `/flows/${id}?decode=true`);
     if (!state.activeFlowRef || state.activeFlowRef.id !== id || state.activeFlowRef.deviceId !== ownerId) return;
     detail._deviceId = ownerId;
     detail._deviceName = deviceDisplayName(dev);
@@ -3265,6 +3298,8 @@ function renderInspector() {
       <div class="inspector-url" title="完整请求地址">${escapeHtml(flow.url || `${flow.host}${flow.path}`)}</div>
       <div class="inspector-actions">
         <button class="btn btn-xs btn-primary" id="insp-replay">${icon("send", "ico-sm")} 编辑重放</button>
+        <button class="btn btn-xs ${flow.marker ? "btn-warn" : ""}" id="insp-star">${icon("bookmark", "ico-sm")} ${flow.marker ? "已星标" : "星标"}</button>
+        <button class="btn btn-xs" id="insp-comment">${icon("code", "ico-sm")} 备注</button>
         <button class="btn btn-xs" id="insp-curl">${icon("terminal", "ico-sm")} 复制 cURL</button>
         <button class="btn btn-xs" id="insp-copy-url">${icon("copy", "ico-sm")} 复制 URL</button>
         <button class="btn btn-xs" id="insp-focus-host" title="仅显示此域名的请求">${icon("target", "ico-sm")} 聚焦域名</button>
@@ -3289,6 +3324,8 @@ function renderInspector() {
   $("#insp-close").onclick = closeInspector;
   $("#insp-jump-dev", pane)?.addEventListener("click", () => switchDevice(ownerId, { forceMount: true }));
   $("#insp-replay").onclick = () => openReplayStudio(flow);
+  $("#insp-star").onclick = () => saveFlowAnnotation(flow, !flow.marker, flow.comment || "");
+  $("#insp-comment").onclick = () => openAnnotationModal(flow);
   $("#insp-curl").onclick = () => copyText(buildCurlCommand(flow), "已复制 cURL 命令");
   $("#insp-copy-url").onclick = () => copyText(flow.url || "", "已复制 URL");
   $("#insp-focus-host").onclick = () => focusHostFilter(flow.host);
@@ -3333,6 +3370,7 @@ function renderInspectorTabContent(flow) {
     return `
       ${flow.error ? `<div class="notice-banner notice-bad">${icon("alert")}<span><strong>错误：</strong>${escapeHtml(flow.error)}</span></div>` : ""}
       ${flow.rewritten ? `<div class="notice-banner notice-info">${icon("sliders")}<span>此请求已命中重写规则：<strong>${escapeHtml(flow.matched_rule || "已匹配")}</strong></span></div>` : ""}
+      ${(flow.marker || flow.comment) ? `<div class="notice-banner notice-warn">${icon("bookmark")}<span>${flow.marker ? "<strong>★ 已星标</strong> " : ""}${escapeHtml(flow.comment || "")}</span></div>` : ""}
 
       <section class="insp-section">
         <div class="insp-section-head"><span>基本信息</span><span class="muted mono">#${flow.id}</span></div>
@@ -3370,6 +3408,7 @@ function renderInspectorTabContent(flow) {
       headers: flow.req_headers || [],
       bodyText: flow.req_body_text || "",
       bodyBase64: flow.req_body_base64 || "",
+      decodedPreview: flow.decoded_req_preview || null,
       isBinary: flow.req_is_binary,
       truncated: flow.req_text_truncated,
       contentType: (flow.req_headers || []).find(([k]) => k.toLowerCase() === "content-type")?.[1] || "",
@@ -3383,6 +3422,7 @@ function renderInspectorTabContent(flow) {
       headers: flow.res_headers || [],
       bodyText: flow.res_body_text || "",
       bodyBase64: flow.res_body_base64 || "",
+      decodedPreview: flow.decoded_res_preview || null,
       isBinary: flow.res_is_binary,
       truncated: flow.res_text_truncated,
       contentType: flow.content_type || (flow.res_headers || []).find(([k]) => k.toLowerCase() === "content-type")?.[1] || "",
@@ -3414,10 +3454,11 @@ function renderInspectorTabContent(flow) {
   return "";
 }
 
-function renderHeadersAndBodySection({ kind, headers, bodyText, bodyBase64, isBinary, truncated, contentType, size }) {
+function renderHeadersAndBodySection({ kind, headers, bodyText, bodyBase64, decodedPreview, isBinary, truncated, contentType, size }) {
   const titlePrefix = kind === "req" ? "请求" : "响应";
   const isImage = String(contentType).toLowerCase().startsWith("image/") && bodyBase64;
-  const { formatted, isJson } = tryFormatBody(bodyText, state.bodyPretty);
+  const effectiveText = (decodedPreview && decodedPreview.json) ? decodedPreview.json : bodyText;
+  const { formatted, isJson } = tryFormatBody(effectiveText, state.bodyPretty);
   let bodyHtml = isJson ? highlightJson(formatted) : escapeHtml(formatted);
   if (state.bodyFind) bodyHtml = highlightSearchHtml(bodyHtml, state.bodyFind);
 
@@ -3434,21 +3475,22 @@ function renderHeadersAndBodySection({ kind, headers, bodyText, bodyBase64, isBi
 
     <section class="insp-section">
       <div class="insp-section-head" style="flex-wrap:wrap">
-        <span>${titlePrefix}体 <span class="muted tabular" style="font-weight:400">(${formatBytes(size)})</span></span>
+        <span>${titlePrefix}体 <span class="muted tabular" style="font-weight:400">(${formatBytes(size)})</span>${decodedPreview?.format ? ` <span class="pill pill-accent" style="margin-left:4px">${escapeHtml(decodedPreview.format)}</span>` : ""}</span>
         <div class="body-toolbar">
-          ${bodyText ? `<input class="field body-find" id="insp-body-find" placeholder="文内搜索…" value="${escapeHtml(state.bodyFind)}" />` : ""}
-          ${bodyText ? `<button class="btn btn-xs ${state.bodyPretty ? "btn-primary" : ""}" id="insp-toggle-pretty">${icon("code", "ico-sm")} 美化</button>` : ""}
-          ${bodyText ? `<button class="btn btn-xs ${state.bodyWrap ? "btn-primary" : ""}" id="insp-toggle-wrap">换行</button>` : ""}
-          ${bodyText ? `<button class="btn btn-xs" id="insp-copy-body">${icon("copy", "ico-sm")} 复制</button>` : ""}
-          ${(bodyText || bodyBase64) ? `<button class="btn btn-xs" id="insp-dl-body">${icon("download", "ico-sm")} 下载</button>` : ""}
+          ${effectiveText ? `<input class="field body-find" id="insp-body-find" placeholder="文内搜索…" value="${escapeHtml(state.bodyFind)}" />` : ""}
+          ${effectiveText ? `<button class="btn btn-xs ${state.bodyPretty ? "btn-primary" : ""}" id="insp-toggle-pretty">${icon("code", "ico-sm")} 美化</button>` : ""}
+          ${effectiveText ? `<button class="btn btn-xs ${state.bodyWrap ? "btn-primary" : ""}" id="insp-toggle-wrap">换行</button>` : ""}
+          ${effectiveText ? `<button class="btn btn-xs" id="insp-copy-body">${icon("copy", "ico-sm")} 复制</button>` : ""}
+          ${(effectiveText || bodyBase64) ? `<button class="btn btn-xs" id="insp-dl-body">${icon("download", "ico-sm")} 下载</button>` : ""}
         </div>
       </div>
 
+      ${decodedPreview?.note ? `<div class="notice-banner notice-info" style="margin:10px 10px 0">${icon("code")}<span>${escapeHtml(decodedPreview.note)}</span></div>` : ""}
       ${truncated ? `<div class="notice-banner notice-warn" style="margin:10px 10px 0">${icon("alert")}<span>内容较大，文本预览已截断。</span></div>` : ""}
 
       ${isImage
         ? `<div class="image-preview-box"><img src="data:${escapeHtml(contentType.split(";")[0])};base64,${bodyBase64}" alt="响应图片预览" /></div>`
-        : bodyText
+        : effectiveText
           ? `<pre class="code-viewer ${state.bodyWrap ? "" : "nowrap"}" id="insp-body-code">${bodyHtml}</pre>`
           : isBinary && bodyBase64
             ? `<div class="muted" style="padding:16px;font-size:12px">二进制内容 (${formatBytes(size)})，可点击右上角「下载」保存原始文件。</div>`
@@ -3474,7 +3516,8 @@ function bindInspectorBodyEvents(flow) {
   });
 
   const isReq = state.inspectorTab === "request";
-  const rawText = isReq ? flow.req_body_text || "" : flow.res_body_text || "";
+  const decoded = isReq ? flow.decoded_req_preview : flow.decoded_res_preview;
+  const rawText = (decoded && decoded.json) ? decoded.json : (isReq ? flow.req_body_text || "" : flow.res_body_text || "");
   const rawB64 = isReq ? flow.req_body_base64 || "" : flow.res_body_base64 || "";
 
   $("#insp-toggle-pretty", pane)?.addEventListener("click", () => {
@@ -3651,11 +3694,136 @@ function openReplayStudio(flow) {
   });
 }
 
-/* ==================== CAPTURE CONFIG & HAR MODALS ==================== */
-function openCaptureConfigModal() {
-  const c = state.capture;
+/* ==================== CAPTURE CONFIG, NETWORK, DIAGNOSTICS & ANNOTATIONS ==================== */
+async function saveFlowAnnotation(flow, marked, comment) {
+  const ownerId = flow._deviceId || state.deviceId;
+  const dev = findDevice(ownerId) || getCurrentDevice();
+  const marker = marked ? ":star:" : "";
+  const cleanComment = String(comment || "").trim();
+  try {
+    await apiForDevice(dev, "/annotations", {
+      method: "PUT",
+      body: json({ id: flow.id, timestampMs: flow.timestamp_ms || 0, marker, comment: cleanComment }),
+    });
+    if (state.activeFlowDetail && state.activeFlowDetail.id === flow.id && (state.activeFlowDetail._deviceId || state.deviceId) === ownerId) {
+      state.activeFlowDetail.marker = marker;
+      state.activeFlowDetail.comment = cleanComment;
+      renderInspector();
+    }
+    await loadFlows(true);
+    toast(marked || cleanComment ? "已保存星标/备注（已与手机同步）" : "已清除标注", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function openAnnotationModal(flow) {
+  const isStarred = Boolean(flow.marker || flow._marker);
+  const currentComment = flow.comment ?? flow._comment ?? "";
   openModal({
-    title: "抓包配置",
+    title: `标注流量 #${flow.id}`,
+    body: `
+      <form id="annotation-form" class="form-grid">
+        <div class="wide" style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--bg-subtle)">
+          <div>
+            <strong style="font-size:13px">★ 星标收藏</strong>
+            <div class="muted" style="font-size:11.5px;margin-top:2px">可在手机 App、Web 和 MCP 中用 <code>~marked</code> 筛选</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" name="marked" ${isStarred ? "checked" : ""} />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <label class="field-group wide">
+          <span class="field-label">备注</span>
+          <input class="field" name="comment" value="${escapeHtml(currentComment)}" placeholder="输入备注，可用 ~comment 检索" maxlength="200" />
+        </label>
+      </form>
+    `,
+    footer: `
+      <button class="btn" type="button" data-close>取消</button>
+      <button class="btn btn-primary" type="submit" form="annotation-form">保存</button>
+    `,
+    onMount(modal) {
+      $("#annotation-form", modal).onsubmit = async event => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const marked = form.elements.namedItem("marked").checked;
+        const comment = form.elements.namedItem("comment").value;
+        closeModal();
+        await saveFlowAnnotation(flow, marked, comment);
+      };
+    },
+  });
+}
+
+async function openDiagnosticsModal() {
+  const dev = getCurrentDevice();
+  openModal({
+    title: `设备诊断 · ${deviceDisplayName(dev)}`,
+    size: "modal-lg",
+    body: `<div class="empty"><p>正在读取 CA 证书、LSPosed 与自动放行域名状态…</p></div>`,
+    footer: `<button class="btn btn-primary" type="button" data-close>关闭</button>`,
+    async onMount(modal) {
+      const renderDiag = async () => {
+        const body = $(".modal-body", modal);
+        try {
+          const d = await apiForDevice(dev, "/diagnostics");
+          const ca = d.caInfo || {};
+          const autoHosts = d.autoBypassHosts || [];
+          body.innerHTML = `
+            <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px">
+              <div class="insp-section" style="padding:10px;margin:0"><div class="muted" style="font-size:11px">Root</div><strong>${d.rootAvailable ? "已授权" : "未就绪"}</strong></div>
+              <div class="insp-section" style="padding:10px;margin:0"><div class="muted" style="font-size:11px">Daemon</div><strong>${d.daemonOnline ? `v${escapeHtml(d.daemonVersion || "?")}` : "离线"}</strong></div>
+              <div class="insp-section" style="padding:10px;margin:0"><div class="muted" style="font-size:11px">系统 CA</div><strong>${d.caSystemReady ? "已安装" : "未就绪"}</strong></div>
+              <div class="insp-section" style="padding:10px;margin:0"><div class="muted" style="font-size:11px">LSPosed</div><strong>${d.lsposedActive ? "已激活" : "未激活"}</strong></div>
+            </div>
+            <section class="insp-section">
+              <div class="insp-section-head"><span>HTTPS 调试 CA 证书</span><span class="muted">Protobuf 协议文件：${d.protobufSchemaFiles || 0}</span></div>
+              <table class="kv-table">
+                <tr><th>安装状态</th><td>${escapeHtml(d.caSystemDetails || "-")}</td></tr>
+                <tr><th>Subject</th><td>${escapeHtml(ca.subject || "-")}</td></tr>
+                <tr><th>Hash 文件名</th><td class="mono">${escapeHtml(ca.subject_hash_name || "-")}</td></tr>
+                <tr><th>SHA-256 指纹</th><td class="mono">${escapeHtml(ca.sha256_fingerprint || "-")}</td></tr>
+                <tr><th>有效期</th><td>${escapeHtml(ca.not_before || "-")} ~ ${escapeHtml(ca.not_after || "-")}</td></tr>
+                <tr><th>在线远程会话数</th><td>${d.activeSessions ?? 1}</td></tr>
+              </table>
+            </section>
+            <section class="insp-section">
+              <div class="insp-section-head">
+                <span>本次会话自动放行域名 (${autoHosts.length})</span>
+                ${autoHosts.length ? `<button class="btn btn-xs btn-danger" type="button" id="diag-clear-ab">一键清除</button>` : ""}
+              </div>
+              ${autoHosts.length
+                ? `<div style="padding:10px;display:flex;flex-wrap:wrap;gap:6px">${autoHosts.map(h => `<span class="pill mono">${escapeHtml(h)}</span>`).join("")}</div>`
+                : `<div class="muted" style="padding:12px;font-size:12px">暂无因客户端证书校验失败而自动放行的域名。</div>`}
+            </section>
+          `;
+          $("#diag-clear-ab", body)?.addEventListener("click", async () => {
+            await apiForDevice(dev, "/bypass/auto", { method: "DELETE" });
+            toast("已清除自动放行域名", "success");
+            await renderDiag();
+          });
+        } catch (err) {
+          body.innerHTML = `<div class="notice-banner notice-bad">${icon("alert")}<span>${escapeHtml(err.message)}</span></div>`;
+        }
+      };
+      await renderDiag();
+    },
+  });
+}
+
+async function openCaptureConfigModal() {
+  const c = state.capture;
+  let net = { upstreamProxy: { enabled: false, scheme: "http", host: "", port: 7890, username: "", password: "" }, hostMappingsText: "", ignoreUpstreamTlsErrors: false };
+  try {
+    net = await api("/network");
+  } catch {
+    // Fallback to defaults if device runs older gateway.
+  }
+  const up = net.upstreamProxy || { enabled: false, scheme: "http", host: "", port: 7890, username: "", password: "" };
+  openModal({
+    title: "抓包与上游网络配置",
     size: "modal-lg",
     body: `
       <form id="capture-config-form" class="form-grid">
@@ -3691,8 +3859,62 @@ function openCaptureConfigModal() {
         </div>
         <label class="field-group wide">
           <span class="field-label">Bypass 绕过域名 <span class="field-hint">每行一个域名，支持通配符 *（例如 *.bank.com）</span></span>
-          <textarea class="area mono" name="bypassHosts" rows="5" placeholder="*.icbc.com.cn&#10;pay.example.com">${escapeHtml((c.bypassHosts || []).join("\n"))}</textarea>
+          <textarea class="area mono" name="bypassHosts" rows="3" placeholder="*.icbc.com.cn&#10;pay.example.com">${escapeHtml((c.bypassHosts || []).join("\n"))}</textarea>
         </label>
+
+        <div class="wide" style="border-top:1px solid var(--line);padding-top:10px;margin-top:4px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+            <div>
+              <strong style="font-size:13px">上游代理链（HTTP CONNECT / SOCKS5）</strong>
+              <div class="muted" style="font-size:11.5px;margin-top:2px">抓包后二次转发至公司代理、科学上网或本地开发代理</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" name="upEnabled" ${up.enabled ? "checked" : ""} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="form-grid">
+            <label class="field-group">
+              <span class="field-label">代理协议</span>
+              <select class="select" name="upScheme" id="cfg-up-scheme">
+                <option value="http">HTTP CONNECT</option>
+                <option value="socks5">SOCKS5</option>
+              </select>
+            </label>
+            <label class="field-group">
+              <span class="field-label">代理端口</span>
+              <input class="field mono" name="upPort" value="${escapeHtml(String(up.port || 7890))}" placeholder="7890" />
+            </label>
+            <label class="field-group wide">
+              <span class="field-label">代理主机</span>
+              <input class="field mono" name="upHost" value="${escapeHtml(up.host || "")}" placeholder="192.168.1.10 或 127.0.0.1" />
+            </label>
+            <label class="field-group">
+              <span class="field-label">用户名（可选）</span>
+              <input class="field mono" name="upUser" value="${escapeHtml(up.username || "")}" />
+            </label>
+            <label class="field-group">
+              <span class="field-label">密码（可选）</span>
+              <input class="field mono" type="password" name="upPass" value="${escapeHtml(up.password || "")}" />
+            </label>
+          </div>
+        </div>
+
+        <label class="field-group wide">
+          <span class="field-label">自定义 Hosts 映射 <span class="field-hint">每行一条，支持通配符与端口（如 api.example.com -> 192.168.1.50:8443）</span></span>
+          <textarea class="area mono" name="hostMappingsText" rows="3" placeholder="api.example.com -> 192.168.1.50:8443&#10;*.dev.local -> 127.0.0.1">${escapeHtml(net.hostMappingsText || "")}</textarea>
+        </label>
+
+        <div class="wide" style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--bg-subtle)">
+          <div>
+            <strong style="font-size:13px">忽略上游自签名/无效 TLS 证书</strong>
+            <div class="muted" style="font-size:11.5px;margin-top:2px">仅用于连接内网测试环境自签名服务端，日常抓包建议关闭</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" name="ignoreUpstreamTlsErrors" ${net.ignoreUpstreamTlsErrors ? "checked" : ""} />
+            <span class="switch-track"></span>
+          </label>
+        </div>
       </form>
     `,
     footer: `
@@ -3705,6 +3927,7 @@ function openCaptureConfigModal() {
       const customWrap = $("#cfg-custom-ports-wrap", modal);
       modeSel.value = c.mode || "whitelist";
       portSel.value = c.portMode || "standard";
+      $("#cfg-up-scheme", modal).value = (up.scheme || "http").toLowerCase() === "socks5" ? "socks5" : "http";
       const syncPorts = () => {
         customWrap.style.display = portSel.value === "custom" ? "flex" : "none";
       };
@@ -3729,11 +3952,197 @@ function openCaptureConfigModal() {
             blockQuic: form.elements.namedItem("blockQuic").checked,
             bypassHosts: String(data.get("bypassHosts") || "").split("\n").map(x => x.trim()).filter(Boolean),
           };
+          const netPayload = {
+            upstreamProxy: {
+              enabled: form.elements.namedItem("upEnabled").checked,
+              scheme: String(data.get("upScheme") || "http"),
+              host: String(data.get("upHost") || "").trim(),
+              port: Math.min(65535, Math.max(1, Number(data.get("upPort")) || 7890)),
+              username: String(data.get("upUser") || "").trim(),
+              password: String(data.get("upPass") || ""),
+            },
+            hostMappingsText: String(data.get("hostMappingsText") || ""),
+            ignoreUpstreamTlsErrors: form.elements.namedItem("ignoreUpstreamTlsErrors").checked,
+          };
+          await api("/network", { method: "PUT", body: json(netPayload) });
           state.capture = await api("/capture", { method: "PUT", body: json(payload) });
           updateCaptureHeaderUi();
           updateSidebarStatus();
           closeModal();
-          toast(state.capture.capturing ? "抓包配置已保存并热生效" : "抓包配置已保存", "success");
+          toast(state.capture.capturing ? "抓包与网络配置已保存并热生效" : "抓包与网络配置已保存", "success");
+        } catch (err) {
+          toast(err.message, "error");
+          btn.disabled = false;
+        }
+      };
+    },
+  });
+}
+
+async function openSessionsModal() {
+  const dev = getCurrentDevice();
+  openModal({
+    title: `历史会话归档 · ${deviceDisplayName(dev)}`,
+    size: "modal-lg",
+    body: `<div class="empty"><p>正在加载历史会话…</p></div>`,
+    footer: `<button class="btn btn-primary" type="button" data-close>关闭</button>`,
+    async onMount(modal) {
+      const renderList = async () => {
+        const body = $(".modal-body", modal);
+        try {
+          const data = await apiForDevice(dev, "/sessions");
+          const list = data.sessions || [];
+          body.innerHTML = `
+            <form id="sess-save-form" class="form-grid" style="margin-bottom:14px">
+              <label class="field-group">
+                <span class="field-label">归档当前列表为新会话</span>
+                <input class="field" name="name" placeholder="输入会话名称（留空自动按时间命名）" maxlength="64" />
+              </label>
+              <label class="field-group">
+                <span class="field-label">备注（可选）</span>
+                <input class="field" name="note" placeholder="例如：回归测试 / 某版本登录问题" maxlength="200" />
+              </label>
+              <div class="wide" style="display:flex;justify-content:space-between;align-items:center">
+                <label class="switch" style="font-size:12px"><input type="checkbox" id="sess-replace" checked /><span class="switch-track"></span><span>加载会话时替换当前列表</span></label>
+                <button class="btn btn-primary btn-sm" type="submit">${icon("bookmark", "ico-sm")} 归档当前流量</button>
+              </div>
+            </form>
+            <section class="insp-section">
+              <div class="insp-section-head"><span>已保存会话 (${list.length})</span></div>
+              ${list.length
+                ? list.map(s => `
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-top:1px solid var(--line)">
+                    <div style="min-width:0;flex:1">
+                      <div style="font-weight:600;font-size:13px">${escapeHtml(s.name)} <span class="pill" style="margin-left:4px">${escapeHtml(s.source || "capture")}</span></div>
+                      <div class="muted" style="font-size:11.5px;margin-top:2px">${s.flow_count} 条 · ${formatBytes(s.size_bytes)} · ${formatDateTime(s.updated_at_ms)}${s.note ? ` · ${escapeHtml(s.note)}` : ""}</div>
+                    </div>
+                    <div style="display:flex;gap:6px;flex-shrink:0">
+                      <button class="btn btn-xs btn-primary" type="button" data-sess-load="${escapeHtml(s.id)}">加载</button>
+                      <button class="btn btn-xs" type="button" data-sess-rename="${escapeHtml(s.id)}" data-sess-name="${escapeHtml(s.name)}" data-sess-note="${escapeHtml(s.note || "")}">重命名</button>
+                      <button class="btn btn-xs btn-danger" type="button" data-sess-del="${escapeHtml(s.id)}">删除</button>
+                    </div>
+                  </div>`).join("")
+                : `<div class="muted" style="padding:14px;font-size:12px">暂无已归档会话。</div>`}
+            </section>
+          `;
+          $("#sess-save-form", body).onsubmit = async event => {
+            event.preventDefault();
+            const fd = new FormData(event.currentTarget);
+            try {
+              const saved = await apiForDevice(dev, "/sessions/save", {
+                method: "POST",
+                body: json({ name: String(fd.get("name") || "").trim() || null, note: String(fd.get("note") || "").trim() || null }),
+              });
+              toast(`已归档「${saved.name}」(${saved.flow_count} 条)`, "success");
+              await renderList();
+            } catch (err) {
+              toast(err.message, "error");
+            }
+          };
+          $$("[data-sess-load]", body).forEach(btn => {
+            btn.onclick = async () => {
+              const replace = Boolean($("#sess-replace", body)?.checked);
+              try {
+                const res = await apiForDevice(dev, `/sessions/${encodeURIComponent(btn.dataset.sessLoad)}/load`, {
+                  method: "POST",
+                  body: json({ replace }),
+                });
+                closeModal();
+                await loadCapture(true);
+                toast(`已加载会话（${res.loaded} 条）`, "success");
+              } catch (err) {
+                toast(err.message, "error");
+              }
+            };
+          });
+          $$("[data-sess-rename]", body).forEach(btn => {
+            btn.onclick = async () => {
+              const nextName = window.prompt("输入新的会话名称：", btn.dataset.sessName || "");
+              if (nextName === null || !nextName.trim()) return;
+              const nextNote = window.prompt("输入备注（可选）：", btn.dataset.sessNote || "");
+              try {
+                await apiForDevice(dev, `/sessions/${encodeURIComponent(btn.dataset.sessRename)}`, {
+                  method: "PUT",
+                  body: json({ name: nextName.trim(), note: nextNote === null ? btn.dataset.sessNote : nextNote.trim() }),
+                });
+                toast("已更新会话信息", "success");
+                await renderList();
+              } catch (err) {
+                toast(err.message, "error");
+              }
+            };
+          });
+          $$("[data-sess-del]", body).forEach(btn => {
+            btn.onclick = async () => {
+              try {
+                await apiForDevice(dev, `/sessions/${encodeURIComponent(btn.dataset.sessDel)}`, { method: "DELETE" });
+                toast("已删除会话");
+                await renderList();
+              } catch (err) {
+                toast(err.message, "error");
+              }
+            };
+          });
+        } catch (err) {
+          body.innerHTML = `<div class="notice-banner notice-bad">${icon("alert")}<span>${escapeHtml(err.message)}</span></div>`;
+        }
+      };
+      await renderList();
+    },
+  });
+}
+
+function openImportHarModal() {
+  const dev = getCurrentDevice();
+  openModal({
+    title: `导入 HAR 档案 · ${deviceDisplayName(dev)}`,
+    body: `
+      <form id="har-import-form" class="form-grid">
+        <label class="field-group wide">
+          <span class="field-label">选择 .har / .json 文件（最大 24 MiB）</span>
+          <input class="field" type="file" id="har-file-input" accept=".har,.json,application/json" required />
+        </label>
+        <label class="field-group wide">
+          <span class="field-label">同时归档为历史会话（可选）</span>
+          <input class="field" id="har-save-as" placeholder="留空仅导入当前列表；填写名称将同时保存到历史会话" maxlength="64" />
+        </label>
+        <div class="wide" style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--bg-subtle)">
+          <div>
+            <strong style="font-size:13px">替换当前流量列表</strong>
+            <div class="muted" style="font-size:11.5px;margin-top:2px">关闭则追加到当前流量之后</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="har-import-replace" checked />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </form>
+    `,
+    footer: `
+      <button class="btn" type="button" data-close>取消</button>
+      <button class="btn btn-primary" type="submit" form="har-import-form" id="har-import-btn">导入 HAR</button>
+    `,
+    onMount(modal) {
+      $("#har-import-form", modal).onsubmit = async event => {
+        event.preventDefault();
+        const file = $("#har-file-input", modal)?.files?.[0];
+        if (!file) return;
+        const btn = $("#har-import-btn", modal);
+        btn.disabled = true;
+        try {
+          const text = await file.text();
+          const replace = $("#har-import-replace", modal).checked;
+          const saveAs = $("#har-save-as", modal).value.trim();
+          const qs = new URLSearchParams({ replace: String(replace) });
+          if (saveAs) qs.set("save_as", saveAs);
+          const res = await apiForDevice(dev, `/flows/import/har?${qs.toString()}`, {
+            method: "POST",
+            body: text,
+            timeoutMs: 25000,
+          });
+          closeModal();
+          await loadCapture(true);
+          toast(`已导入 ${res.imported} 条 HAR 记录`, "success");
         } catch (err) {
           toast(err.message, "error");
           btn.disabled = false;
@@ -3929,8 +4338,19 @@ async function loadFlows(forceRender = false) {
     if (gen !== state.viewGeneration) return;
     const devName = deviceDisplayName(dev);
     const devColor = dev.color || DEVICE_COLORS[0];
-    const list = (result.flows || []).map(f => ({ ...f, _deviceId: dev.deviceId, _deviceName: devName, _deviceColor: devColor }));
-    const sig = `${dev.deviceId}|${result.total}|${result.syntaxWarning || ""}|` + list.map(f => `${f.id}:${f.status}:${f.duration_ms}:${f.res_size}:${f.rewritten ? 1 : 0}:${f.ws_frame_count || 0}:${f.error || ""}`).join(",");
+    const annMap = new Map((result.annotations || []).map(a => [`${a.id}:${a.timestampMs}`, a]));
+    const list = (result.flows || []).map(f => {
+      const ann = annMap.get(`${f.id}:${f.timestamp_ms || 0}`);
+      return {
+        ...f,
+        _deviceId: dev.deviceId,
+        _deviceName: devName,
+        _deviceColor: devColor,
+        _marker: ann?.marker || "",
+        _comment: ann?.comment || "",
+      };
+    });
+    const sig = `${dev.deviceId}|${result.total}|${result.syntaxWarning || ""}|` + list.map(f => `${f.id}:${f.status}:${f.duration_ms}:${f.res_size}:${f.rewritten ? 1 : 0}:${f.ws_frame_count || 0}:${f.error || ""}:${f._marker}:${f._comment}`).join(",");
     const changed = forceRender || sig !== state.flowsSig;
 
     state.flows = list;
@@ -3995,8 +4415,17 @@ async function loadAggregatedFlows(forceRender, gen) {
     totalAll += Number(result.total ?? (result.flows || []).length);
     if (!syntaxWarning && result.syntaxWarning) syntaxWarning = result.syntaxWarning;
 
+    const annMap = new Map((result.annotations || []).map(a => [`${a.id}:${a.timestampMs}`, a]));
     for (const f of result.flows || []) {
-      mergedFlows.push({ ...f, _deviceId: dev.deviceId, _deviceName: devName, _deviceColor: devColor });
+      const ann = annMap.get(`${f.id}:${f.timestamp_ms || 0}`);
+      mergedFlows.push({
+        ...f,
+        _deviceId: dev.deviceId,
+        _deviceName: devName,
+        _deviceColor: devColor,
+        _marker: ann?.marker || "",
+        _comment: ann?.comment || "",
+      });
     }
     for (const h of result.topHosts || []) {
       hostCounts.set(h.host, (hostCounts.get(h.host) || 0) + h.count);

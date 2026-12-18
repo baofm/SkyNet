@@ -17,7 +17,7 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_WS_FRAMES_PER_FLOW: usize = 500;
 pub const MAX_WS_FRAME_PREVIEW_BYTES: usize = 64 * 1024; // 64 KiB
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsFrame {
     pub id: u64,
     pub direction: String, // "send" | "recv"
@@ -54,7 +54,7 @@ pub struct FlowSummary {
     pub response_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowDetail {
     pub id: u64,
     pub uid: Option<u32>,
@@ -350,6 +350,165 @@ impl FlowStore {
     pub fn get(&self, id: u64) -> Option<FlowDetail> {
         let guard = self.flows.read().unwrap();
         guard.iter().find(|f| f.id == id).cloned()
+    }
+
+    pub fn snapshot_all(&self) -> Vec<FlowDetail> {
+        self.flows.read().unwrap().iter().cloned().collect()
+    }
+
+    /// Load a batch of saved flows into the active store (optionally replacing existing flows).
+    /// Each loaded flow receives a fresh monotonic id to prevent collisions.
+    pub fn load_details(&self, details: Vec<FlowDetail>, replace: bool) -> usize {
+        let mut guard = self.flows.write().unwrap();
+        if replace {
+            guard.clear();
+        }
+        let mut loaded = 0usize;
+        for mut item in details {
+            item.id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if guard.len() >= self.max_flows {
+                guard.pop_front();
+            }
+            guard.push_back(item);
+            loaded += 1;
+        }
+        loaded
+    }
+
+    /// Parse a HAR 1.2 JSON document and import entries into the active store.
+    pub fn import_har(&self, har_json: &str, replace: bool) -> Result<usize, String> {
+        let root: Value =
+            serde_json::from_str(har_json).map_err(|e| format!("HAR JSON 解析失败: {e}"))?;
+        let entries = root
+            .get("log")
+            .and_then(|l| l.get("entries"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| "HAR 缺少 log.entries 数组".to_string())?;
+
+        if replace {
+            self.clear();
+        }
+
+        let mut imported = 0usize;
+        for entry in entries.iter().take(self.max_flows) {
+            let Some(req) = entry.get("request") else {
+                continue;
+            };
+            let res = entry.get("response");
+            let method = req
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let raw_url = req.get("url").and_then(Value::as_str).unwrap_or("").trim();
+            if raw_url.is_empty() {
+                continue;
+            }
+            let (scheme, host, port, path) = parse_har_url(raw_url);
+            let protocol = res
+                .and_then(|r| r.get("httpVersion"))
+                .or_else(|| req.get("httpVersion"))
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("HTTP/1.1")
+                .to_string();
+            let status = res
+                .and_then(|r| r.get("status"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u16;
+            let req_headers = parse_har_headers(req.get("headers"));
+            let res_headers = parse_har_headers(res.and_then(|r| r.get("headers")));
+
+            let req_body = req
+                .get("postData")
+                .and_then(|pd| pd.get("text"))
+                .and_then(Value::as_str)
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_default();
+
+            let (res_body, res_mime) = res
+                .and_then(|r| r.get("content"))
+                .map(|c| {
+                    let mime = c
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let text = c.get("text").and_then(Value::as_str).unwrap_or("");
+                    let is_b64 = c
+                        .get("encoding")
+                        .and_then(Value::as_str)
+                        .map(|e| e.eq_ignore_ascii_case("base64"))
+                        .unwrap_or(false);
+                    let bytes = if is_b64 {
+                        BASE64_STANDARD
+                            .decode(text.trim())
+                            .unwrap_or_else(|_| text.as_bytes().to_vec())
+                    } else {
+                        text.as_bytes().to_vec()
+                    };
+                    (bytes, mime)
+                })
+                .unwrap_or_else(|| (Vec::new(), String::new()));
+
+            let mut final_res_headers = res_headers;
+            if !res_mime.is_empty() && find_header(&final_res_headers, "content-type").is_none() {
+                final_res_headers.push(("content-type".to_string(), res_mime));
+            }
+            // Imported HAR bodies are already decoded text/bytes; drop stale Content-Encoding so decode_body doesn't double-gunzip.
+            final_res_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+
+            let duration_ms = entry
+                .get("time")
+                .and_then(Value::as_f64)
+                .map(|t| t.max(0.0).round() as u64)
+                .unwrap_or(0);
+            let timestamp_ms = entry
+                .get("startedDateTime")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339_ms)
+                .unwrap_or_else(now_timestamp_ms);
+            let remote_addr = entry
+                .get("serverIPAddress")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|ip| format!("{ip}:{port}"))
+                .unwrap_or_else(|| format!("{host}:{port}"));
+
+            let req_size = req_body.len();
+            let res_size = res_body.len();
+            let error = entry
+                .get("comment")
+                .and_then(Value::as_str)
+                .filter(|c| c.starts_with("Error: "))
+                .map(|c| c.trim_start_matches("Error: ").to_string());
+
+            self.insert(NewFlow {
+                uid: None,
+                method,
+                scheme,
+                host,
+                port,
+                path,
+                url: raw_url.to_string(),
+                protocol,
+                status,
+                req_size,
+                res_size,
+                remote_addr,
+                req_headers,
+                res_headers: final_res_headers,
+                req_body,
+                res_body,
+                duration_ms,
+                timestamp_ms,
+                error,
+                rewritten: false,
+                matched_rule: None,
+            });
+            imported += 1;
+        }
+        Ok(imported)
     }
 
     /// Update the captured response body and metrics for a streaming/SSE flow in place.
@@ -727,6 +886,65 @@ fn parse_query_params(path: &str, redact: bool) -> Vec<Value> {
             None => json!({ "name": pair, "value": "" }),
         })
         .collect()
+}
+
+fn parse_har_headers(val: Option<&Value>) -> Vec<(String, String)> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let name = item.get("name")?.as_str()?.trim();
+                    if name.is_empty() || name.starts_with(':') {
+                        return None;
+                    }
+                    let value = item.get("value").and_then(Value::as_str).unwrap_or("");
+                    Some((name.to_string(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_har_url(raw: &str) -> (String, String, u16, String) {
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => ("https".to_string(), raw),
+    };
+    let default_port = if scheme == "http" || scheme == "ws" { 80 } else { 443 };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        None => match rest.find('?') {
+            Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
+            None => (rest, "/".to_string()),
+        },
+    };
+    let authority_no_auth = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let (host, port) = if let Some(v6) = authority_no_auth.strip_prefix('[') {
+        if let Some(end) = v6.find(']') {
+            let h = v6[..end].to_string();
+            let p = v6[end + 1..]
+                .strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            (h, p)
+        } else {
+            (authority_no_auth.to_string(), default_port)
+        }
+    } else if let Some((h, p)) = authority_no_auth.rsplit_once(':') {
+        match p.parse::<u16>() {
+            Ok(port) => (h.to_string(), port),
+            Err(_) => (authority_no_auth.to_string(), default_port),
+        }
+    } else {
+        (authority_no_auth.to_string(), default_port)
+    };
+    (scheme, host, port, path)
+}
+
+fn parse_rfc3339_ms(s: &str) -> Option<i64> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|dt| (dt.unix_timestamp_nanos() / 1_000_000) as i64)
 }
 
 fn format_timestamp_ms(ms: i64) -> String {
@@ -1278,5 +1496,47 @@ mod tests {
         assert_eq!(req_hdrs[1]["value"], "[REDACTED]");
         assert_eq!(req_hdrs[2]["value"], "SkyNetTest");
         assert_eq!(entry["response"]["headers"][0]["value"], "[REDACTED]");
+    }
+
+    #[test]
+    fn test_import_har_roundtrip_and_base64() {
+        let store = FlowStore::new(20);
+        store.insert(NewFlow {
+            uid: Some(10234),
+            method: "POST".into(),
+            scheme: "https".into(),
+            host: "api.example.com".into(),
+            port: 8443,
+            path: "/v1/orders?page=2".into(),
+            url: "https://api.example.com:8443/v1/orders?page=2".into(),
+            protocol: "HTTP/2.0".into(),
+            status: 201,
+            remote_addr: "10.0.0.1:8443".into(),
+            req_headers: vec![("content-type".into(), "application/json".into())],
+            res_headers: vec![("content-type".into(), "application/json".into())],
+            req_body: b"{\"item\":1}".to_vec(),
+            res_body: b"{\"order_id\":99}".to_vec(),
+            req_size: 10,
+            res_size: 15,
+            duration_ms: 42,
+            timestamp_ms: 1733754800123,
+            error: None,
+            rewritten: false,
+            matched_rule: None,
+        });
+
+        let har = store.export_har_with_options(false);
+        let target = FlowStore::new(20);
+        let imported = target.import_har(&har.to_string(), true).unwrap();
+        assert_eq!(imported, 1);
+        let (rows, total) = target.query(&FlowFilter::default());
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].method, "POST");
+        assert_eq!(rows[0].host, "api.example.com");
+        assert_eq!(rows[0].port, 8443);
+        assert_eq!(rows[0].status, 201);
+        let detail = target.get(rows[0].id).unwrap();
+        assert_eq!(detail.req_body_text, "{\"item\":1}");
+        assert_eq!(detail.res_body_text, "{\"order_id\":99}");
     }
 }

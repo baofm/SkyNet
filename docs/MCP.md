@@ -269,15 +269,21 @@ Agent 会找到两台设备各自对应的 `flow_id` 后调用 `diff_flows`，�
 | `pair_device` | 默认 | 使用 IP + 6 位配对码配对或更新令牌与地址 |
 | `remove_device` | 默认 | 从本地配置移除设备（不影响手机） |
 | `get_capture_status` | 默认 | 查看抓包配置与状态（自动把 `targetUids` 解析为应用名/包名） |
+| `get_diagnostics` | 默认 | 获取设备诊断（Root、Daemon、CA 指纹与安装状态、LSPosed、Protobuf 协议数、自动放行域名与上游网络配置） |
 | `list_apps` | 默认 | 按名称/包名/UID 检索手机已安装应用 |
 | `summarize_traffic` | 默认 | 流量全局概览（状态分布、Top Host/接口、失败样本、慢请求） |
-| `search_flows` | 默认 | `FlowFilterEngine` 表达式 + 结构化条件筛选、多机聚合、排序与分页 |
-| `get_flow_detail` | 默认 | 单条详情（默认脱敏、剥离 base64、截断、支持分段/`body_grep`/`json_path`） |
+| `search_flows` | 默认 | `FlowFilterEngine` 表达式 + 结构化条件筛选（含 `only_marked`）、多机聚合、排序与分页 |
+| `get_flow_detail` | 默认 | 单条详情（自动附带手机端 Protobuf/gRPC/编码 JSON 解码预览与星标备注；默认脱敏、剥离 base64、截断） |
 | `diff_flows` | 默认 | 两条流量（支持跨设备）的 Query/Header/JSON/文本结构化 Diff |
 | `list_rules` | 默认 | 查看重写规则、断点规则与待处理断点（默认脱敏） |
+| `list_sessions` | 默认 | 列出手机已归档的历史抓包会话 |
 | `export_har` | 默认 | 导出 HAR 1.2 到本地目录（默认 `redact=true`，支持多机合并） |
 | `replay_request` | `--enable-replay` 或 `--enable-write` | 克隆已有流量局部覆盖后重放，或发自定义请求 |
 | `set_capture` | `--enable-write` | 启停抓包、切换模式、支持 `target_packages` 自动解析 UID |
+| `configure_network` | `--enable-write` | 配置上游代理（HTTP CONNECT / SOCKS5）、自定义 Hosts、忽略上游自签名 TLS 或清除自动放行域名 |
+| `annotate_flow` | `--enable-write` | 为流量添加/清除星标与备注（同步到手机 App 与 Web） |
+| `manage_session` | `--enable-write` | 归档当前会话、加载/重命名/删除历史会话 |
+| `import_har` | `--enable-write` | 导入本地 `.har` 文件到手机（支持覆盖/追加及同步归档为会话） |
 | `manage_rewrite_rule` | `--enable-write` | `upsert` / `toggle` / `delete` 重写规则（`rewrite_headers`/`map_local`/`map_remote`） |
 | `manage_breakpoint` | `--enable-write` | `upsert_rule` / `toggle_rule` / `delete_rule` / `resolve` 待处理断点 |
 | `clear_flows` | `--enable-write` | 清空指定设备流量（强制要求 `confirm: true`） |

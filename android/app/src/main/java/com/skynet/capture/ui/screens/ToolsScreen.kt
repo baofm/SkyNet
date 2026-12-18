@@ -1,5 +1,8 @@
 package com.skynet.capture.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -59,6 +62,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.skynet.capture.data.model.SessionMeta
+import com.skynet.capture.data.model.UpstreamProxyConfig
 import com.skynet.capture.ui.SkyNetUiState
 import com.skynet.capture.ui.theme.SkyNetIcons
 
@@ -76,6 +81,15 @@ fun ToolsScreen(
     onApplyCustomPorts: (String) -> Unit,
     onBypassHostsChange: (String) -> Unit,
     onBlockQuicChange: (Boolean) -> Unit,
+    onUpdateUpstreamProxy: (UpstreamProxyConfig) -> Unit,
+    onHostMappingsChange: (String) -> Unit,
+    onIgnoreUpstreamTlsChange: (Boolean) -> Unit,
+    onClearAutoBypassHosts: () -> Unit,
+    onRefreshSessions: () -> Unit,
+    onSaveSession: (name: String, note: String) -> Unit,
+    onLoadSession: (id: String, replace: Boolean) -> Unit,
+    onDeleteSession: (id: String) -> Unit,
+    onImportHarUri: (uri: Uri, replace: Boolean) -> Unit,
     onToggleFloatingWindow: () -> Unit,
     onStartRemoteWeb: () -> Unit,
     onStopRemoteWeb: () -> Unit,
@@ -177,9 +191,20 @@ fun ToolsScreen(
                         onCustomPortsTextChange = onCustomPortsTextChange,
                         onApplyCustomPorts = onApplyCustomPorts,
                         onBypassHostsChange = onBypassHostsChange,
-                        onBlockQuicChange = onBlockQuicChange
+                        onBlockQuicChange = onBlockQuicChange,
+                        onUpdateUpstreamProxy = onUpdateUpstreamProxy,
+                        onHostMappingsChange = onHostMappingsChange,
+                        onIgnoreUpstreamTlsChange = onIgnoreUpstreamTlsChange,
+                        onClearAutoBypassHosts = onClearAutoBypassHosts
                     )
-                    2 -> AdvancedToolsSection(state = state)
+                    2 -> AdvancedToolsSection(
+                        state = state,
+                        onRefreshSessions = onRefreshSessions,
+                        onSaveSession = onSaveSession,
+                        onLoadSession = onLoadSession,
+                        onDeleteSession = onDeleteSession,
+                        onImportHarUri = onImportHarUri
+                    )
                 }
                 Spacer(modifier = Modifier.height(12.dp))
             }
@@ -413,7 +438,11 @@ private fun ProxyAndCaSection(
     onCustomPortsTextChange: (String) -> Unit,
     onApplyCustomPorts: (String) -> Unit,
     onBypassHostsChange: (String) -> Unit,
-    onBlockQuicChange: (Boolean) -> Unit
+    onBlockQuicChange: (Boolean) -> Unit,
+    onUpdateUpstreamProxy: (UpstreamProxyConfig) -> Unit,
+    onHostMappingsChange: (String) -> Unit,
+    onIgnoreUpstreamTlsChange: (Boolean) -> Unit,
+    onClearAutoBypassHosts: () -> Unit
 ) {
     SectionCard(title = "HTTPS 系统 CA 证书") {
         val ca = state.caInfo
@@ -564,13 +593,378 @@ private fun ProxyAndCaSection(
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier.fillMaxWidth()
         )
+
+        if (state.autoBypassHosts.isNotEmpty()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "本次会话自动放行 (${state.autoBypassHosts.size})",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        state.autoBypassHosts.joinToString(", "),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                TextButton(onClick = onClearAutoBypassHosts) {
+                    Text("清除")
+                }
+            }
+        }
+    }
+
+    UpstreamNetworkCard(
+        state = state,
+        onUpdateUpstreamProxy = onUpdateUpstreamProxy,
+        onHostMappingsChange = onHostMappingsChange,
+        onIgnoreUpstreamTlsChange = onIgnoreUpstreamTlsChange
+    )
+}
+
+@Composable
+private fun UpstreamNetworkCard(
+    state: SkyNetUiState,
+    onUpdateUpstreamProxy: (UpstreamProxyConfig) -> Unit,
+    onHostMappingsChange: (String) -> Unit,
+    onIgnoreUpstreamTlsChange: (Boolean) -> Unit
+) {
+    var scheme by remember(state.upstreamProxy.scheme) { mutableStateOf(state.upstreamProxy.scheme) }
+    var host by remember(state.upstreamProxy.host) { mutableStateOf(state.upstreamProxy.host) }
+    var portText by remember(state.upstreamProxy.port) { mutableStateOf(state.upstreamProxy.port.toString()) }
+    var username by remember(state.upstreamProxy.username) { mutableStateOf(state.upstreamProxy.username) }
+    var password by remember(state.upstreamProxy.password) { mutableStateOf(state.upstreamProxy.password) }
+    val enabled = state.upstreamProxy.enabled
+
+    fun saveProxy(nextEnabled: Boolean = enabled, nextScheme: String = scheme) {
+        val parsedPort = portText.trim().toIntOrNull()?.coerceIn(1, 65535) ?: 7890
+        onUpdateUpstreamProxy(
+            UpstreamProxyConfig(
+                enabled = nextEnabled,
+                scheme = nextScheme,
+                host = host.trim(),
+                port = parsedPort,
+                username = username.trim(),
+                password = password
+            )
+        )
+    }
+
+    SectionCard(title = "上游代理与开发网络") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "启用上游代理链 (HTTP / SOCKS5)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    "将抓包流量二次转发到公司代理、本地 VPN 或开发机代理",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = { saveProxy(nextEnabled = it) }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf("http" to "HTTP CONNECT", "socks5" to "SOCKS5").forEach { (s, label) ->
+                FilterChip(
+                    selected = scheme.equals(s, true),
+                    onClick = {
+                        scheme = s
+                        saveProxy(nextScheme = s)
+                    },
+                    label = { Text(label) }
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = host,
+                onValueChange = { host = it },
+                label = { Text("代理主机") },
+                placeholder = { Text("192.168.1.10 或 127.0.0.1") },
+                singleLine = true,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(2f)
+            )
+            OutlinedTextField(
+                value = portText,
+                onValueChange = { portText = it.filter(Char::isDigit).take(5) },
+                label = { Text("端口") },
+                placeholder = { Text("7890") },
+                singleLine = true,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = username,
+                onValueChange = { username = it },
+                label = { Text("用户名 (可选)") },
+                singleLine = true,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("密码 (可选)") },
+                singleLine = true,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Button(
+            onClick = { saveProxy() },
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("保存并热更新上游代理")
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        OutlinedTextField(
+            value = state.hostMappingsText,
+            onValueChange = onHostMappingsChange,
+            label = { Text("自定义 Hosts 映射 (每行一条，支持通配符与端口)") },
+            placeholder = { Text("api.example.com -> 192.168.1.50:8443\n*.dev.local -> 127.0.0.1") },
+            minLines = 2,
+            maxLines = 6,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "忽略上游自签名/无效 TLS 证书",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    "仅用于内网/测试环境自签名服务端，日常抓包建议保持关闭",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = state.ignoreUpstreamTlsErrors,
+                onCheckedChange = onIgnoreUpstreamTlsChange
+            )
+        }
     }
 }
 
 @Composable
-private fun AdvancedToolsSection(state: SkyNetUiState) {
+private fun AdvancedToolsSection(
+    state: SkyNetUiState,
+    onRefreshSessions: () -> Unit,
+    onSaveSession: (name: String, note: String) -> Unit,
+    onLoadSession: (id: String, replace: Boolean) -> Unit,
+    onDeleteSession: (id: String) -> Unit,
+    onImportHarUri: (uri: Uri, replace: Boolean) -> Unit
+) {
+    SessionArchiveCard(
+        state = state,
+        onRefreshSessions = onRefreshSessions,
+        onSaveSession = onSaveSession,
+        onLoadSession = onLoadSession,
+        onDeleteSession = onDeleteSession,
+        onImportHarUri = onImportHarUri
+    )
     XposedConfigCard(isLsposedActive = state.isLsposedActive)
     ProtobufSchemaCard()
+}
+
+@Composable
+private fun SessionArchiveCard(
+    state: SkyNetUiState,
+    onRefreshSessions: () -> Unit,
+    onSaveSession: (name: String, note: String) -> Unit,
+    onLoadSession: (id: String, replace: Boolean) -> Unit,
+    onDeleteSession: (id: String) -> Unit,
+    onImportHarUri: (uri: Uri, replace: Boolean) -> Unit
+) {
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var saveName by remember { mutableStateOf("") }
+    var saveNote by remember { mutableStateOf("") }
+    var replaceOnImport by remember { mutableStateOf(true) }
+
+    val harPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) onImportHarUri(uri, replaceOnImport)
+    }
+
+    SectionCard(title = "历史会话与 HAR 导入") {
+        Text(
+            text = "将当前内存抓包记录压缩归档到本地磁盘，或直接导入外部 .har 档案回放分析。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = {
+                    saveName = ""
+                    saveNote = ""
+                    showSaveDialog = true
+                },
+                enabled = !state.isBusy && state.isDaemonOnline && state.totalFlows > 0,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("归档当前 (${state.totalFlows})")
+            }
+            OutlinedButton(
+                onClick = { harPicker.launch(arrayOf("application/json", "application/octet-stream", "*/*")) },
+                enabled = !state.isBusy,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("导入 .har")
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "导入或加载会话时替换当前列表",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Switch(checked = replaceOnImport, onCheckedChange = { replaceOnImport = it })
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "已归档会话 (${state.sessions.size})",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium
+            )
+            TextButton(onClick = onRefreshSessions, enabled = state.isDaemonOnline) {
+                Text("刷新")
+            }
+        }
+
+        if (state.sessions.isEmpty()) {
+            Text(
+                "暂无已保存的历史会话。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            state.sessions.forEach { sess: SessionMeta ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(sess.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                "${sess.flowCount} 条 · ${(sess.sizeBytes / 1024).coerceAtLeast(1)} KB" +
+                                    if (sess.note.isNotBlank()) " · ${sess.note}" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row {
+                            TextButton(onClick = { onLoadSession(sess.id, replaceOnImport) }) {
+                                Text("加载")
+                            }
+                            TextButton(onClick = { onDeleteSession(sess.id) }) {
+                                Text("删除", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveDialog = false },
+            title = { Text("归档当前抓包会话") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = saveName,
+                        onValueChange = { saveName = it },
+                        label = { Text("会话名称 (留空自动按时间命名)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = saveNote,
+                        onValueChange = { saveNote = it },
+                        label = { Text("备注 (可选)") },
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showSaveDialog = false
+                    onSaveSession(saveName, saveNote)
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveDialog = false }) { Text("取消") }
+            }
+        )
+    }
 }
 
 @Composable

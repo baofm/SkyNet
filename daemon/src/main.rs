@@ -6,8 +6,10 @@ mod iptables;
 mod proc_uid;
 mod proxy;
 mod rules;
+mod sessions;
 mod state;
 mod store;
+mod upstream;
 
 use std::sync::Arc;
 
