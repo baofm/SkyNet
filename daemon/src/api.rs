@@ -30,6 +30,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/capture/start", post(capture_start))
         .route("/api/capture/stop", post(capture_stop))
         .route("/api/flows", get(list_flows).delete(clear_flows))
+        .route("/api/flows/view", post(flow_view))
         .route("/api/flows/export/har", get(export_har))
         .route("/api/flows/{id}", get(get_flow_detail))
         .route("/api/ca/info", get(ca_info))
@@ -256,6 +257,17 @@ async fn list_flows(
 
     let (flows, total) = state.store.query(&filter);
     Json(FlowsListResponse { flows, total })
+}
+
+async fn flow_view(
+    State(state): State<Arc<AppState>>,
+    Json(terms): Json<Vec<crate::store::ContentTerm>>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || state.store.view(terms)).await {
+        Ok(Ok(flows)) => Json(FlowsListResponse { total: flows.len(), flows }).into_response(),
+        Ok(Err(message)) => (StatusCode::BAD_REQUEST, message).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn get_flow_detail(
@@ -700,6 +712,17 @@ mod tests {
         let v = json_body(resp).await;
         assert_eq!(v["total"], 1);
         assert_eq!(v["flows"][0]["id"], id);
+
+        let resp = app.clone().oneshot(
+            Request::post("/api/flows/view")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"[{"field":"body","pattern":"pear"},{"field":"body","pattern":"pong"}]"#))
+                .unwrap()
+        ).await.unwrap();
+        let v = json_body(resp).await;
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["flows"][0]["matches"], json!([1]));
+        assert!(v["flows"][0].get("res_body_text").is_none());
 
         let resp = app
             .clone()

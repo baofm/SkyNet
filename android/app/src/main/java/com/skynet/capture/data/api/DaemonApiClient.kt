@@ -7,6 +7,7 @@ import com.skynet.capture.data.model.CaptureStartRequest
 import com.skynet.capture.data.model.CaptureStartResponse
 import com.skynet.capture.data.model.CaptureStopResponse
 import com.skynet.capture.data.model.ClearFlowsResponse
+import com.skynet.capture.data.model.ContentTerm
 import com.skynet.capture.data.model.CreateBreakpointRuleRequest
 import com.skynet.capture.data.model.CreateRewriteRuleRequest
 import com.skynet.capture.data.model.FlowDetail
@@ -101,6 +102,9 @@ class DaemonApiClient(
             executeAndDecode<FlowsResponse>(req)
         }
     }
+
+    suspend fun getFlowView(terms: List<ContentTerm>): Result<FlowsResponse> =
+        executePost("/api/flows/view", json.encodeToString(terms))
 
     suspend fun getFlowDetail(id: Long): Result<FlowDetail> =
         executeGet("/api/flows/$id")

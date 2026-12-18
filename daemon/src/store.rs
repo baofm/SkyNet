@@ -6,7 +6,7 @@ use std::sync::RwLock;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
@@ -48,6 +48,8 @@ pub struct FlowSummary {
     pub rewritten: bool,
     pub matched_rule: Option<String>,
     pub ws_frame_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,6 +108,7 @@ impl FlowDetail {
             rewritten: self.rewritten,
             matched_rule: self.matched_rule.clone(),
             ws_frame_count: self.ws_frames.len(),
+            matches: Vec::new(),
         }
     }
 }
@@ -124,6 +127,40 @@ pub struct FlowFilter {
     pub header_q: Option<String>,
     pub req_header_q: Option<String>,
     pub res_header_q: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentField {
+    Body, RequestBody, ResponseBody, Header, RequestHeader, ResponseHeader,
+}
+
+#[derive(Deserialize)]
+pub struct ContentTerm {
+    field: ContentField,
+    pattern: String,
+}
+
+impl ContentTerm {
+    fn matches(&self, f: &FlowDetail) -> bool {
+        use ContentField::*;
+        let q = &self.pattern;
+        match self.field {
+            Body | RequestBody | ResponseBody => {
+                let req = !matches!(self.field, ResponseBody);
+                let res = !matches!(self.field, RequestBody);
+                (req && contains_ignore_case(&f.req_body_text, q))
+                    || (res && contains_ignore_case(&f.res_body_text, q))
+                    || f.ws_frames.iter().any(|frame| {
+                        ((req && frame.direction == "send") || (res && frame.direction == "recv"))
+                            && contains_ignore_case(&frame.payload_text, q)
+                    })
+            }
+            Header => headers_contain(&f.req_headers, q) || headers_contain(&f.res_headers, q),
+            RequestHeader => headers_contain(&f.req_headers, q),
+            ResponseHeader => headers_contain(&f.res_headers, q),
+        }
+    }
 }
 
 pub struct NewFlow {
@@ -270,6 +307,27 @@ impl FlowStore {
             flow.res_is_binary = decoded.binary;
             flow.res_text_truncated = decoded.truncated;
         }
+    }
+
+    // Return every retained summary from one snapshot. Android evaluates the full
+    // expression, so even a row with no matching content terms may be selected.
+    pub fn view(&self, mut terms: Vec<ContentTerm>) -> Result<Vec<FlowSummary>, String> {
+        if terms.len() > 32 || terms.iter().any(|t| t.pattern.is_empty() || t.pattern.len() > 4096) {
+            return Err("最多 32 个内容条件，每项须为 1 至 4096 字节".into());
+        }
+        for term in &mut terms {
+            term.pattern = term.pattern.to_lowercase();
+        }
+        let guard = self.flows.read().unwrap();
+        Ok(guard.iter().rev().map(|f| {
+            let mut row = f.summary();
+            for (index, term) in terms.iter().enumerate() {
+                if term.matches(f) {
+                    row.matches.push(index);
+                }
+            }
+            row
+        }).collect())
     }
 
     pub fn query(&self, filter: &FlowFilter) -> (Vec<FlowSummary>, usize) {
@@ -1002,6 +1060,29 @@ mod tests {
                 timestamp_ms: 1733754801100,
             },
         );
+
+        let terms = serde_json::from_str(r#"[
+            {"field":"body","pattern":"iphone"},
+            {"field":"body","pattern":"PING_PONG"},
+            {"field":"response_header","pattern":"trace-abc"},
+            {"field":"request_body","pattern":"ping_pong"},
+            {"field":"response_body","pattern":"ping_pong"}
+        ]"#).unwrap();
+        let rows = store.view(terms).unwrap();
+        assert_eq!(rows[0].matches, vec![1, 4]);
+        assert_eq!(rows[1].matches, vec![0, 2]);
+        assert_eq!(store.view(vec![]).unwrap().len(), 2);
+
+        let full = FlowStore::new(MAX_FLOWS);
+        let mut sample = store.get(ws_id).unwrap();
+        for id in 1..=MAX_FLOWS as u64 {
+            sample.id = id;
+            full.flows.write().unwrap().push_back(sample.clone());
+        }
+        let rows = full.view(vec![]).unwrap();
+        assert_eq!(rows.len(), MAX_FLOWS);
+        assert_eq!(rows.last().unwrap().id, 1);
+        assert_eq!(rows.first().unwrap().id, MAX_FLOWS as u64);
 
         // Request body search (ASCII case-insensitive + CJK)
         let (res, total) = store.query(&FlowFilter {

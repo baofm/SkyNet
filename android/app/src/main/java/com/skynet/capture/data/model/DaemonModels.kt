@@ -64,8 +64,12 @@ data class FlowSummary(
     val error: String? = null,
     val rewritten: Boolean = false,
     @SerialName("matched_rule") val matchedRule: String? = null,
-    @SerialName("ws_frame_count") val wsFrameCount: Int = 0
+    @SerialName("ws_frame_count") val wsFrameCount: Int = 0,
+    val matches: Set<Int> = emptySet()
 )
+
+@Serializable
+data class ContentTerm(val field: String, val pattern: String)
 
 @Serializable
 data class FlowsResponse(

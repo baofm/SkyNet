@@ -20,7 +20,7 @@ import com.skynet.capture.core.DaemonController
 import com.skynet.capture.core.FilterPreset
 import com.skynet.capture.core.FlowFilterEngine
 import com.skynet.capture.core.ProtocolFilter
-import com.skynet.capture.core.RemoteContentQuery
+import com.skynet.capture.data.model.ContentTerm
 import com.skynet.capture.core.RootManager
 import com.skynet.capture.data.api.DaemonApiClient
 import com.skynet.capture.data.model.BreakpointRule
@@ -127,14 +127,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var pollingJob: Job? = null
     private var bypassHotReloadJob: Job? = null
     private var filterJob: Job? = null
-    private var remoteSearchJob: Job? = null
     private var appsLoadedOnce: Boolean = false
-
-    // Latest flow list returned by daemon matching the active RemoteContentQuery
-    @Volatile
-    private var serverFilteredFlows: List<FlowSummary> = emptyList()
-    @Volatile
-    private var lastRemoteQuery: RemoteContentQuery = RemoteContentQuery()
+    private var snapshotTerms: List<ContentTerm>? = null
 
     init {
         // Keep constructor and first frame free of blocking disk I/O and su forks.
@@ -436,116 +430,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun fetchFlowsOnce() {
-        viewModelScope.launch {
-            val requestFilter = _uiState.value.filterState
-            val remote = FlowFilterEngine.extractRemoteContentQuery(requestFilter)
-            val res = apiClient.getFlows(
-                sinceId = 0L,
-                limit = 1000,
-                bodyQuery = remote.bodyQ,
-                reqBodyQuery = remote.reqBodyQ,
-                resBodyQuery = remote.resBodyQ,
-                headerQuery = remote.headerQ,
-                reqHeaderQuery = remote.reqHeaderQ,
-                resHeaderQuery = remote.resHeaderQ
-            )
-            res.onSuccess { data ->
-                val latestFilter = _uiState.value.filterState
-                val latestRemote = FlowFilterEngine.extractRemoteContentQuery(latestFilter)
-                if (latestRemote != remote) {
-                    // Discard stale response if user already changed body/header query
-                    return@onSuccess
-                }
-
-                serverFilteredFlows = data.flows
-                lastRemoteQuery = remote
-
-                val filtered = withContext(Dispatchers.Default) {
-                    FlowFilterEngine.filterFlows(data.flows, latestFilter) { uid ->
-                        appInfoCache.getAppInfoForUid(uid)
-                    }
-                }
-                _uiState.update { cur ->
-                    val nextRaw = if (remote.isEmpty) data.flows else cur.rawFlows
-                    val nextTotal = if (remote.isEmpty) data.total else maxOf(cur.totalFlows, data.total)
-                    if (cur.filterState == latestFilter) {
-                        cur.copy(
-                            isDaemonOnline = true,
-                            rawFlows = nextRaw,
-                            flows = filtered.flows,
-                            totalFlows = nextTotal,
-                            filterSyntaxWarning = filtered.syntaxWarning,
-                            isSearchingContent = false
-                        )
-                    } else {
-                        cur.copy(
-                            isDaemonOnline = true,
-                            rawFlows = nextRaw,
-                            totalFlows = nextTotal,
-                            isSearchingContent = false
-                        )
-                    }
-                }
-                if (_uiState.value.filterState != latestFilter) {
-                    applyFilterStateChange { it }
-                }
-                val visibleUids = data.flows.asSequence().map { it.uid }.distinct().take(32).toList()
-                if (visibleUids.isNotEmpty()) {
-                    launch { appInfoCache.warmUpUids(visibleUids, loadIcons = true) }
-                }
-                if (remote.isEmpty && _uiState.value.isCapturing) {
-                    CaptureForegroundService.updateCount(appContext, data.total)
-                }
-            }.onFailure {
-                _uiState.update { it.copy(isSearchingContent = false) }
-            }
-        }
+        if (filterJob?.isActive != true) refreshView(forceFetch = true)
     }
 
     private fun applyFilterStateChange(transform: (CaptureFilterState) -> CaptureFilterState) {
-        val prevFilter = _uiState.value.filterState
-        val nextFilter = transform(prevFilter)
-        val prevRemote = FlowFilterEngine.extractRemoteContentQuery(prevFilter)
-        val nextRemote = FlowFilterEngine.extractRemoteContentQuery(nextFilter)
-        val remoteChanged = prevRemote != nextRemote
+        val next = transform(_uiState.value.filterState)
+        if (next == _uiState.value.filterState) return
+        _uiState.update { it.copy(filterState = next, isSearchingContent = true, filterSyntaxWarning = null) }
+        refreshView(forceFetch = false)
+    }
 
-        _uiState.update {
-            it.copy(
-                filterState = nextFilter,
-                isSearchingContent = if (remoteChanged && !nextRemote.isEmpty) true else it.isSearchingContent
-            )
-        }
-
-        if (remoteChanged) {
-            remoteSearchJob?.cancel()
-            remoteSearchJob = viewModelScope.launch {
-                if (!nextRemote.isEmpty) {
-                    delay(220L)
-                }
-                fetchFlowsOnce()
-            }
-            if (!nextRemote.isEmpty) {
-                return
-            }
-        }
-
-        val source = if (lastRemoteQuery == nextRemote) serverFilteredFlows else _uiState.value.rawFlows
+    // One job owns the snapshot and its results. A change cancels both the debounce
+    // and the pending evaluation, and polling never starts a second concurrent read.
+    private fun refreshView(forceFetch: Boolean) {
         filterJob?.cancel()
         filterJob = viewModelScope.launch {
-            val filtered = withContext(Dispatchers.Default) {
-                FlowFilterEngine.filterFlows(source, nextFilter) { uid ->
-                    appInfoCache.getAppInfoForUid(uid)
+            val state = _uiState.value
+            val plan = withContext(Dispatchers.Default) { FlowFilterEngine.prepare(state.filterState) }
+            val fetch = forceFetch || snapshotTerms == null || (plan.terms.isNotEmpty() && plan.terms != snapshotTerms)
+            val rows = if (fetch) {
+                if (!forceFetch) delay(220)
+                val data = apiClient.getFlowView(plan.terms).getOrElse { err ->
+                    val message = if (err.message?.startsWith("HTTP 404") == true ||
+                        err.message?.startsWith("HTTP 405") == true
+                    ) "请重启后台服务以使用新版筛选" else "加载列表失败，请刷新重试"
+                    _uiState.update {
+                        it.copy(flows = emptyList(), isSearchingContent = false, filterSyntaxWarning = message)
+                    }
+                    return@launch
                 }
+                data.flows
+            } else state.rawFlows
+            val result = withContext(Dispatchers.Default) {
+                plan.evaluate(rows, appInfoCache::getAppInfoForUid)
             }
+            if (fetch) snapshotTerms = plan.terms
             _uiState.update {
-                if (it.filterState == nextFilter) {
-                    it.copy(
-                        flows = filtered.flows,
-                        filterSyntaxWarning = filtered.syntaxWarning
-                    )
-                } else {
-                    it
-                }
+                it.copy(
+                    isDaemonOnline = fetch || it.isDaemonOnline,
+                    rawFlows = rows,
+                    flows = result.flows,
+                    totalFlows = rows.size,
+                    filterSyntaxWarning = result.syntaxWarning,
+                    isSearchingContent = false
+                )
+            }
+            if (fetch) {
+                val uids = result.flows.asSequence().map { it.uid }.distinct().take(32).toList()
+                if (uids.isNotEmpty()) viewModelScope.launch { appInfoCache.warmUpUids(uids, loadIcons = true) }
+                if (state.isCapturing) CaptureForegroundService.updateCount(appContext, rows.size)
             }
         }
     }
@@ -683,8 +616,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = apiClient.clearFlows()
             res.onSuccess {
-                serverFilteredFlows = emptyList()
-                _uiState.update { s -> s.copy(rawFlows = emptyList(), flows = emptyList(), totalFlows = 0) }
+                filterJob?.cancel()
+                snapshotTerms = null
+                _uiState.update { s -> s.copy(rawFlows = emptyList(), flows = emptyList(), totalFlows = 0, isSearchingContent = false) }
                 if (_uiState.value.isCapturing) {
                     CaptureForegroundService.updateCount(appContext, 0)
                 }
