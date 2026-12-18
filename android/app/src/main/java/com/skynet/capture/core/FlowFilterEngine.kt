@@ -43,6 +43,7 @@ data class FilterPreset(
     val minResponseBytes: Long = 0L,
     val focusHosts: List<String> = emptyList(),
     val excludeHosts: List<String> = emptyList(),
+    val selectedAppUids: List<Int> = emptyList(),
     val builtIn: Boolean = false
 )
 
@@ -133,6 +134,7 @@ data class CaptureFilterState(
         minResponseBytes = minResponseBytes,
         focusHosts = focusHosts.toList(),
         excludeHosts = excludeHosts.toList(),
+        selectedAppUids = selectedAppUids.sorted(),
         builtIn = false
     )
 
@@ -157,7 +159,8 @@ data class CaptureFilterState(
             minDurationMs = preset.minDurationMs,
             minResponseBytes = preset.minResponseBytes,
             focusHosts = preset.focusHosts.toSet(),
-            excludeHosts = preset.excludeHosts.toSet()
+            excludeHosts = preset.excludeHosts.toSet(),
+            selectedAppUids = preset.selectedAppUids.toSet()
         )
     }
 }
