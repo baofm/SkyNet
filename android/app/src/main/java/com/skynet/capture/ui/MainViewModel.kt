@@ -20,6 +20,7 @@ import com.skynet.capture.core.DaemonController
 import com.skynet.capture.core.FilterPreset
 import com.skynet.capture.core.FlowFilterEngine
 import com.skynet.capture.core.FlowOrder
+import com.skynet.capture.core.retainAnnotations
 import com.skynet.capture.core.ProtocolFilter
 import com.skynet.capture.data.model.ContentTerm
 import com.skynet.capture.core.RootManager
@@ -436,6 +437,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (filterJob?.isActive != true) refreshView(forceFetch = true)
     }
 
+    fun updateAnnotation(target: FlowSummary, marked: Boolean, comment: String) {
+        val ref = FlowRef(target)
+        val state = _uiState.value
+        val row = state.rawFlows.firstOrNull { FlowRef(it) == ref }
+        if (row == null) {
+            showMessage("这条记录已移出列表")
+            return
+        }
+        val updated = row.copy(marker = if (marked) ":star:" else "", comment = comment.trim())
+        _uiState.update {
+            it.copy(
+                rawFlows = state.rawFlows.map { item -> if (item === row) updated else item },
+                isSearchingContent = true
+            )
+        }
+        refreshView(forceFetch = false)
+    }
+
     fun setFlowOrder(order: FlowOrder) {
         if (_uiState.value.flowOrder == order) return
         _uiState.update { it.copy(flowOrder = order) }
@@ -470,7 +489,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     return@launch
                 }
-                data.flows
+                withContext(Dispatchers.Default) { retainAnnotations(state.rawFlows, data.flows) }
             } else state.rawFlows
             val result = withContext(Dispatchers.Default) {
                 val filtered = plan.evaluate(rows, appInfoCache::getAppInfoForUid)

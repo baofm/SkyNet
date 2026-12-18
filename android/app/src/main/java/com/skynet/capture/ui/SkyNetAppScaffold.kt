@@ -186,6 +186,7 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
                     appInfoCache = viewModel.appInfoCache,
                     onToggleCapture = { viewModel.toggleCapture() },
                     onOrderChange = viewModel::setFlowOrder,
+                    onUpdateAnnotation = viewModel::updateAnnotation,
                     onFilterQueryChange = { viewModel.updateFilterQuery(it) },
                     onAppendFilterQuery = { viewModel.appendFilterQuery(it) },
                     onUpdateFilterState = { viewModel.updateFilterState(it) },

@@ -42,6 +42,8 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -106,6 +108,7 @@ fun CaptureScreen(
     appInfoCache: AppInfoCache,
     onToggleCapture: () -> Unit,
     onOrderChange: (FlowOrder) -> Unit,
+    onUpdateAnnotation: (FlowSummary, Boolean, String) -> Unit,
     onFilterQueryChange: (String) -> Unit,
     onAppendFilterQuery: (String) -> Unit,
     onUpdateFilterState: (CaptureFilterState) -> Unit,
@@ -416,6 +419,14 @@ fun CaptureScreen(
                 item(key = "order") {
                     FlowOrderChip(state.flowOrder, onOrderChange)
                 }
+                item(key = "marked") {
+                    FilterChip(
+                        selected = filter.onlyMarked,
+                        onClick = { onUpdateFilterState(filter.copy(onlyMarked = !filter.onlyMarked)) },
+                        leadingIcon = { Icon(Icons.Default.Star, null, Modifier.size(16.dp)) },
+                        label = { Text("已标记") }
+                    )
+                }
                 item(key = "hide_assets") {
                     FilterChip(
                         selected = filter.hideAssets,
@@ -646,8 +657,12 @@ fun CaptureScreen(
         val cacheVer by appInfoCache.cacheVersion.collectAsState()
         val targetApp = remember(targetFlow.uid, cacheVer) { appInfoCache.peekAppInfoForUid(targetFlow.uid) }
         val isFocused = targetFlow.host in filter.focusHosts
-        FlowQuickFilterDialog(
+        FlowQuickFilterSheet(
             flow = targetFlow,
+            onAnnotate = { marked, note ->
+                onUpdateAnnotation(targetFlow, marked, note)
+                longPressedFlow = null
+            },
             appName = targetApp.appName,
             isFocused = isFocused,
             onDismiss = { longPressedFlow = null },
@@ -939,6 +954,12 @@ private fun FlowListItem(
                         )
                     }
                 }
+                if (flow.marker.isNotEmpty()) {
+                    Icon(
+                        Icons.Default.Star, contentDescription = "已标记",
+                        tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(16.dp)
+                    )
+                }
                 if (isFocusedHost) {
                     Icon(
                         imageVector = SkyNetIcons.CenterFocusStrong,
@@ -970,6 +991,16 @@ private fun FlowListItem(
 
             Spacer(modifier = Modifier.height(4.dp))
 
+            if (flow.comment.isNotBlank()) {
+                Text(
+                    text = flow.comment,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(bottom = 4.dp)
+                )
+            }
             // Bottom Metadata Row: App Name + Duration + Size + Timestamp
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1692,9 +1723,11 @@ private fun FilterSyntaxHelpDialog(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FlowQuickFilterDialog(
+private fun FlowQuickFilterSheet(
     flow: FlowSummary,
+    onAnnotate: (Boolean, String) -> Unit,
     appName: String,
     isFocused: Boolean,
     onDismiss: () -> Unit,
@@ -1704,78 +1737,123 @@ private fun FlowQuickFilterDialog(
     onFilterPathPrefix: () -> Unit,
     onCopyUrl: () -> Unit
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Column {
-                Text("快捷过滤", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    text = "${flow.method} ${flow.host}${flow.path}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+    val marked = flow.marker.isNotEmpty()
+    var editing by remember { mutableStateOf(false) }
+    if (editing) {
+        var note by remember { mutableStateOf(flow.comment) }
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("本次会话备注") },
+            text = {
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { if (it.length <= 500) note = it },
+                    label = { Text("备注") },
+                    supportingText = { Text("仅在本次会话显示 · ${note.length}/500") },
+                    minLines = 2,
+                    maxLines = 5,
+                    trailingIcon = {
+                        if (note.isNotEmpty()) IconButton(onClick = { note = "" }) {
+                            Icon(Icons.Default.Clear, contentDescription = "清除备注")
+                        }
+                    }
                 )
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (flow.host.isNotBlank()) {
-                    OutlinedButton(
-                        onClick = onToggleFocusHost,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(SkyNetIcons.CenterFocusStrong, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (isFocused) "取消聚焦域名: ${flow.host}" else "聚焦此域名 (Focus): ${flow.host}",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = onExcludeHost,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(SkyNetIcons.VisibilityOff, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "隐藏此域名 (Exclude): ${flow.host}",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+            },
+            confirmButton = {
+                TextButton(onClick = { onAnnotate(marked, note) }) {
+                    Text(if (note.isBlank() && flow.comment.isNotEmpty()) "删除备注" else "保存")
+                }
+            },
+            dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+        )
+        return
+    }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "${flow.method} ${flow.host}${flow.path}",
+                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onAnnotate(!marked, flow.comment) },
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                ) {
+                    Icon(Icons.Default.Star, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (marked) "取消标记" else "标记")
                 }
                 OutlinedButton(
-                    onClick = onFocusApp,
-                    modifier = Modifier.fillMaxWidth()
+                    onClick = { editing = true },
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                 ) {
-                    Icon(SkyNetIcons.Android, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("仅看此应用: $appName", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                OutlinedButton(
-                    onClick = onFilterPathPrefix,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(SkyNetIcons.FilterList, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("按路径前缀过滤", maxLines = 1)
-                }
-                OutlinedButton(
-                    onClick = onCopyUrl,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(SkyNetIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("复制完整 URL")
+                    Icon(Icons.Default.Edit, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (flow.comment.isEmpty()) "添加备注" else "编辑备注")
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            HorizontalDivider()
+            if (flow.host.isNotBlank()) {
+                OutlinedButton(
+                    onClick = onToggleFocusHost,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                ) {
+                    Icon(SkyNetIcons.CenterFocusStrong, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isFocused) "取消聚焦域名: ${flow.host}" else "聚焦域名: ${flow.host}",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onExcludeHost,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                ) {
+                    Icon(SkyNetIcons.VisibilityOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "排除域名: ${flow.host}",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onFocusApp,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            ) {
+                Icon(SkyNetIcons.Android, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("仅看此应用: $appName", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+                onClick = onFilterPathPrefix,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            ) {
+                Icon(SkyNetIcons.FilterList, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("按路径前缀过滤", maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onCopyUrl,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            ) {
+                Icon(SkyNetIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("复制完整 URL")
+            }
         }
-    )
+    }
 }
 
 @Composable

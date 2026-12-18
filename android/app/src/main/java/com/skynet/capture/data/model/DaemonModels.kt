@@ -2,6 +2,7 @@ package com.skynet.capture.data.model
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 @Serializable
 data class HealthResponse(
@@ -67,7 +68,9 @@ data class FlowSummary(
     @SerialName("ws_frame_count") val wsFrameCount: Int = 0,
     val matches: Set<Int> = emptySet(),
     @SerialName("request_type") val requestType: String? = null,
-    @SerialName("response_type") val responseType: String? = null
+    @SerialName("response_type") val responseType: String? = null,
+    @Transient val marker: String = "",
+    @Transient val comment: String = ""
 )
 
 @Serializable

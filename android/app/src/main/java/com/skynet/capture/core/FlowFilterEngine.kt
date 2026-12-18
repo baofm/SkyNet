@@ -33,6 +33,7 @@ data class FilterPreset(
     val headerQuery: String = "",
     val hideAssets: Boolean = false,
     val onlyRewritten: Boolean = false,
+    val onlyMarked: Boolean = false,
     val useRegex: Boolean = false,
     val invertMatch: Boolean = false,
     val methods: List<String> = emptyList(),
@@ -62,6 +63,7 @@ data class CaptureFilterState(
     val invertMatch: Boolean = false,
     val hideAssets: Boolean = false,
     val onlyRewritten: Boolean = false,
+    val onlyMarked: Boolean = false,
     val methods: Set<String> = emptySet(),
     val statusGroups: Set<String> = emptySet(),
     val contentCategories: Set<ContentCategory> = emptySet(),
@@ -81,6 +83,7 @@ data class CaptureFilterState(
             invertMatch ||
             hideAssets ||
             onlyRewritten ||
+            onlyMarked ||
             methods.isNotEmpty() ||
             statusGroups.isNotEmpty() ||
             contentCategories.isNotEmpty() ||
@@ -102,6 +105,7 @@ data class CaptureFilterState(
             if (invertMatch) count++
             if (hideAssets) count++
             if (onlyRewritten) count++
+            if (onlyMarked) count++
             if (methods.isNotEmpty()) count++
             if (statusGroups.isNotEmpty()) count++
             if (contentCategories.isNotEmpty()) count++
@@ -124,6 +128,7 @@ data class CaptureFilterState(
         headerQuery = headerQuery,
         hideAssets = hideAssets,
         onlyRewritten = onlyRewritten,
+        onlyMarked = onlyMarked,
         useRegex = useRegex,
         invertMatch = invertMatch,
         methods = methods.toList(),
@@ -149,6 +154,7 @@ data class CaptureFilterState(
             invertMatch = preset.invertMatch,
             hideAssets = preset.hideAssets,
             onlyRewritten = preset.onlyRewritten,
+            onlyMarked = preset.onlyMarked,
             methods = preset.methods.map { it.uppercase() }.toSet(),
             statusGroups = preset.statusGroups.map { it.lowercase() }.toSet(),
             contentCategories = preset.contentCategories.mapNotNull {
@@ -215,6 +221,8 @@ object FlowFilterEngine {
     )
 
     val SYNTAX_HELP_ITEMS: List<SyntaxHelpItem> = listOf(
+        SyntaxHelpItem("~marked / ~marker", "已标记 / 按星标名称匹配", "~marked"),
+        SyntaxHelpItem("~comment <内容>", "搜索本次会话的备注", "~comment "),
         SyntaxHelpItem("~q / ~s", "尚无响应 / 已有响应", "~q"),
         SyntaxHelpItem("~e", "记录到错误", "~e"),
         SyntaxHelpItem("~http / ~websocket", "HTTP 请求 / WebSocket 会话", "~websocket"),
@@ -324,6 +332,7 @@ object FlowFilterEngine {
     ): Boolean {
         if (state.hideAssets && isStaticAsset(flow)) return false
         if (state.onlyRewritten && !flow.rewritten) return false
+        if (state.onlyMarked && flow.marker.isEmpty()) return false
         if (state.minDurationMs > 0L && flow.durationMs < state.minDurationMs) return false
         if (state.minResponseBytes > 0L && flow.resSize < state.minResponseBytes) return false
 
@@ -688,6 +697,15 @@ object FlowFilterEngine {
                 "~hq", "~reqheader" -> contentArg("request_header")
                 "~hs", "~resheader" -> contentArg("response_header")
                 "~all" -> MATCH_ALL
+                "~marked" -> FilterNode { f, _ -> f.marker.isNotEmpty() }
+                "~marker" -> {
+                    val m = compileSafe(consumeArg(), true)
+                    FilterNode { f, _ -> m.matches(f.marker) }
+                }
+                "~comment" -> {
+                    val m = compileSafe("(?m)" + consumeArg(), true)
+                    FilterNode { f, _ -> m.matches(f.comment) }
+                }
                 "~e", "~err" -> FilterNode { flow, _ -> !flow.error.isNullOrBlank() }
                 "~a", "~asset" -> FilterNode { flow, _ -> isStaticAsset(flow) }
                 "~w", "~ws", "~websocket" -> FilterNode { flow, _ -> isWebSocket(flow) }
