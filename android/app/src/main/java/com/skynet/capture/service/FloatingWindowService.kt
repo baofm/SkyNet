@@ -25,6 +25,7 @@ import com.skynet.capture.MainActivity
 import com.skynet.capture.data.api.DaemonApiClient
 import com.skynet.capture.data.model.CaptureStartRequest
 import com.skynet.capture.data.model.FlowSummary
+import com.skynet.capture.data.model.FlowRef
 import com.skynet.capture.data.prefs.SkyNetPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -300,8 +301,23 @@ class FloatingWindowService : Service() {
         }
         expandedToggleBtn = toggleBtn
 
-        val clearBtn = createChipButton("清空", "#1E293B", "#CBD5E1") {
-            handleClearFlows()
+        val clearBtn = createChipButton("删除本页", "#1E293B", "#CBD5E1") {}
+        var pending: List<FlowRef>? = null
+        val reset = Runnable {
+            pending = null
+            clearBtn.text = "删除本页"
+        }
+        clearBtn.setOnClickListener {
+            clearBtn.removeCallbacks(reset)
+            val rows = pending
+            if (rows != null) {
+                reset.run()
+                handleClearFlows(rows)
+            } else if (latestFlows.isNotEmpty()) {
+                pending = latestFlows.map(::FlowRef)
+                clearBtn.text = "确认删除 " + latestFlows.size + " 条"
+                clearBtn.postDelayed(reset, 3500)
+            }
         }
 
         val openAppBtn = createChipButton("打开应用", "#1E293B", "#38BDF8") {
@@ -511,12 +527,12 @@ class FloatingWindowService : Service() {
         }
     }
 
-    private fun handleClearFlows() {
+    private fun handleClearFlows(rows: List<FlowRef>) {
         serviceScope.launch {
-            val res = apiClient.clearFlows()
+            val res = apiClient.removeFlows(rows)
             if (res.isSuccess) {
-                latestFlows = emptyList()
-                totalFlows = 0
+                latestFlows = latestFlows.filterNot { FlowRef(it) in rows }
+                totalFlows = (totalFlows - rows.size).coerceAtLeast(0)
                 _stateChangedEvents.tryEmit(Unit)
                 renderDynamicState()
             }

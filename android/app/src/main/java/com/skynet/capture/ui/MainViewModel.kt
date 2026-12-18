@@ -29,6 +29,7 @@ import com.skynet.capture.data.model.CaptureStartRequest
 import com.skynet.capture.data.model.CreateBreakpointRuleRequest
 import com.skynet.capture.data.model.CreateRewriteRuleRequest
 import com.skynet.capture.data.model.FlowDetail
+import com.skynet.capture.data.model.FlowRef
 import com.skynet.capture.data.model.FlowSummary
 import com.skynet.capture.data.model.HealthResponse
 import com.skynet.capture.data.model.PendingBreakpoint
@@ -612,30 +613,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showMessage("已删除预设")
     }
 
-    fun clearFlows() {
+    fun clearFlows(rows: List<FlowRef>) {
+        if (rows.isEmpty() || _uiState.value.isBusy) return
         viewModelScope.launch {
-            val res = apiClient.clearFlows()
-            res.onSuccess {
+            _uiState.update { it.copy(isBusy = true) }
+            val res = apiClient.removeFlows(rows)
+            _uiState.update { it.copy(isBusy = false) }
+            res.onSuccess { response ->
                 filterJob?.cancel()
-                snapshotTerms = null
-                _uiState.update { s -> s.copy(rawFlows = emptyList(), flows = emptyList(), totalFlows = 0, isSearchingContent = false) }
-                if (_uiState.value.isCapturing) {
-                    CaptureForegroundService.updateCount(appContext, 0)
+                val removed = rows.toSet()
+                _uiState.update { state ->
+                    val remaining = state.rawFlows.filterNot { FlowRef(it) in removed }
+                    state.copy(
+                        rawFlows = remaining,
+                        flows = state.flows.filterNot { FlowRef(it) in removed },
+                        totalFlows = remaining.size,
+                        isSearchingContent = false
+                    )
                 }
-                showMessage("已清空 ${it.cleared} 条抓包记录")
-            }.onFailure { err ->
-                showMessage("清空失败: ${err.message}")
-            }
+                showMessage("已删除 ${response.cleared} 条记录")
+            }.onFailure { showMessage("删除失败，记录可能已变化，请刷新重试") }
+            fetchFlowsOnce()
         }
     }
 
-    fun exportHar(redact: Boolean = false, onShareUriReady: (Intent) -> Unit) {
+    fun exportHar(rows: List<FlowRef>, redact: Boolean, onShareUriReady: (Intent) -> Unit) {
+        if (rows.isEmpty() || _uiState.value.isBusy) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
-            val res = apiClient.exportHar(redact = redact)
-            _uiState.update { it.copy(isBusy = false) }
+            val res = apiClient.exportHar(rows, redact)
             res.onSuccess { harJson ->
-                val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
                 val tag = if (redact) "_redacted" else ""
                 val fileName = "skynet_${timestamp}${tag}.har"
                 val saved = saveHarToDownloadsAndCache(fileName, harJson)
@@ -652,8 +660,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     showMessage("保存 HAR 文件失败")
                 }
             }.onFailure { err ->
-                showMessage("导出 HAR 失败: ${err.message}")
+                showMessage(if (err.message?.startsWith("HTTP 409") == true) "记录已变化，请刷新后重新导出" else "导出 HAR 失败")
             }
+            _uiState.update { it.copy(isBusy = false) }
         }
     }
 

@@ -11,6 +11,7 @@ import com.skynet.capture.data.model.ContentTerm
 import com.skynet.capture.data.model.CreateBreakpointRuleRequest
 import com.skynet.capture.data.model.CreateRewriteRuleRequest
 import com.skynet.capture.data.model.FlowDetail
+import com.skynet.capture.data.model.FlowRef
 import com.skynet.capture.data.model.FlowsResponse
 import com.skynet.capture.data.model.HealthResponse
 import com.skynet.capture.data.model.OkResponse
@@ -109,22 +110,14 @@ class DaemonApiClient(
     suspend fun getFlowDetail(id: Long): Result<FlowDetail> =
         executeGet("/api/flows/$id")
 
-    suspend fun clearFlows(): Result<ClearFlowsResponse> = withContext(Dispatchers.IO) {
-        runCatching {
-            val req = Request.Builder()
-                .url("$baseUrl/api/flows")
-                .delete()
-                .build()
-            executeAndDecode<ClearFlowsResponse>(req)
-        }
-    }
+    suspend fun removeFlows(rows: List<FlowRef>): Result<ClearFlowsResponse> =
+        executePost("/api/flows/remove", json.encodeToString(rows))
 
-    suspend fun exportHar(redact: Boolean = false): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun exportHar(rows: List<FlowRef>, redact: Boolean): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val suffix = if (redact) "?redact=true" else ""
             val req = Request.Builder()
-                .url("$baseUrl/api/flows/export/har$suffix")
-                .get()
+                .url("$baseUrl/api/flows/export/har?redact=$redact")
+                .post(json.encodeToString(rows).toRequestBody(JSON_MEDIA_TYPE))
                 .build()
             client.newCall(req).execute().use { response ->
                 val body = response.body?.string().orEmpty()

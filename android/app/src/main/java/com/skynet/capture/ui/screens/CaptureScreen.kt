@@ -43,8 +43,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
@@ -89,6 +87,7 @@ import com.skynet.capture.core.FilterPreset
 import com.skynet.capture.core.FlowFilterEngine
 import com.skynet.capture.core.ProtocolFilter
 import com.skynet.capture.data.model.FlowSummary
+import com.skynet.capture.data.model.FlowRef
 import com.skynet.capture.ui.SkyNetUiState
 import com.skynet.capture.ui.theme.SkyNetIcons
 
@@ -117,8 +116,8 @@ fun CaptureScreen(
     onApplyPreset: (FilterPreset) -> Unit,
     onSavePreset: (String) -> Unit,
     onDeletePreset: (String) -> Unit,
-    onClearFlows: () -> Unit,
-    onExportHar: (redact: Boolean) -> Unit,
+    onClearFlows: (List<FlowRef>) -> Unit,
+    onExportHar: (List<FlowRef>, Boolean) -> Unit,
     onRefresh: () -> Unit,
     onFlowClick: (Long) -> Unit,
     onToggleFloatingWindow: () -> Unit,
@@ -132,8 +131,9 @@ fun CaptureScreen(
     val filter = state.filterState
     var showAdvancedSheet by remember { mutableStateOf(false) }
     var showSyntaxHelp by remember { mutableStateOf(false) }
-    var showExportMenu by remember { mutableStateOf(false) }
-    var showClearConfirm by remember { mutableStateOf(false) }
+    var action by remember { mutableStateOf<FlowAction?>(null) }
+    val actionsEnabled = state.isDaemonOnline && !state.isBusy && state.rawFlows.isNotEmpty() &&
+        !state.isSearchingContent && state.filterSyntaxWarning == null
     var longPressedFlow by remember { mutableStateOf<FlowSummary?>(null) }
 
     val statusDotColor = when {
@@ -197,38 +197,11 @@ fun CaptureScreen(
                     IconButton(onClick = onRefresh) {
                         Icon(Icons.Default.Refresh, contentDescription = "刷新")
                     }
-                    IconButton(
-                        onClick = { showClearConfirm = true },
-                        enabled = state.isDaemonOnline && state.rawFlows.isNotEmpty()
-                    ) {
-                        Icon(SkyNetIcons.DeleteSweep, contentDescription = "清空记录")
+                    IconButton(onClick = { action = FlowAction.Delete }, enabled = actionsEnabled) {
+                        Icon(SkyNetIcons.DeleteSweep, contentDescription = "删除记录")
                     }
-                    Box {
-                        IconButton(
-                            onClick = { showExportMenu = true },
-                            enabled = state.isDaemonOnline && state.rawFlows.isNotEmpty()
-                        ) {
-                            Icon(SkyNetIcons.Download, contentDescription = "导出 HAR")
-                        }
-                        DropdownMenu(
-                            expanded = showExportMenu,
-                            onDismissRequest = { showExportMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("导出 HAR 1.2（完整）") },
-                                onClick = {
-                                    showExportMenu = false
-                                    onExportHar(false)
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("隐私脱敏导出 HAR（遮罩 Token/Cookie）") },
-                                onClick = {
-                                    showExportMenu = false
-                                    onExportHar(true)
-                                }
-                            )
-                        }
+                    IconButton(onClick = { action = FlowAction.Export }, enabled = actionsEnabled) {
+                        Icon(SkyNetIcons.Download, contentDescription = "导出 HAR")
                     }
                 }
             )
@@ -592,24 +565,18 @@ fun CaptureScreen(
         }
     }
 
-    if (showClearConfirm) {
-        AlertDialog(
-            onDismissRequest = { showClearConfirm = false },
-            title = { Text("清空抓包记录？") },
-            text = { Text("将清除当前已捕获的 ${state.rawFlows.size} 条请求记录，此操作不可撤销。") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showClearConfirm = false
-                        onClearFlows()
-                    }
-                ) {
-                    Text("确认清空")
-                }
+    action?.let { current ->
+        FlowActionSheet(
+            action = current,
+            selection = remember {
+                FlowSelection(state.rawFlows, state.flows, filter.hasActiveFilters)
             },
-            dismissButton = {
-                TextButton(onClick = { showClearConfirm = false }) {
-                    Text("取消")
+            onDismiss = { action = null },
+            onConfirm = { rows, redact ->
+                action = null
+                when (current) {
+                    FlowAction.Delete -> onClearFlows(rows)
+                    FlowAction.Export -> onExportHar(rows, redact)
                 }
             }
         )

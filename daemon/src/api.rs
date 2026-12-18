@@ -31,7 +31,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/capture/stop", post(capture_stop))
         .route("/api/flows", get(list_flows).delete(clear_flows))
         .route("/api/flows/view", post(flow_view))
-        .route("/api/flows/export/har", get(export_har))
+        .route("/api/flows/remove", post(remove_selected))
+        .route("/api/flows/export/har", get(export_har).post(export_selected))
         .route("/api/flows/{id}", get(get_flow_detail))
         .route("/api/ca/info", get(ca_info))
         .route("/api/ca/regenerate", post(ca_regenerate))
@@ -293,6 +294,28 @@ async fn clear_flows(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
 struct ExportHarQuery {
     #[serde(default)]
     redact: bool,
+}
+
+async fn remove_selected(
+    State(state): State<Arc<AppState>>,
+    Json(refs): Json<Vec<crate::store::FlowRef>>,
+) -> Response {
+    match state.store.remove_selected(refs) {
+        Ok(count) => Json(json!({ "ok": true, "cleared": count })).into_response(),
+        Err(message) => (StatusCode::CONFLICT, message).into_response(),
+    }
+}
+
+async fn export_selected(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ExportHarQuery>,
+    Json(refs): Json<Vec<crate::store::FlowRef>>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || state.store.export_selected(refs, q.redact)).await {
+        Ok(Ok(doc)) => Json(doc).into_response(),
+        Ok(Err(message)) => (StatusCode::CONFLICT, message).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn export_har(
@@ -748,6 +771,19 @@ mod tests {
         let v = json_body(resp).await;
         assert_eq!(v["log"]["version"], "1.2");
         assert_eq!(v["log"]["entries"].as_array().unwrap().len(), 1);
+
+        let selected = json!([{"id":id,"timestamp_ms":1733754800000_i64}]);
+        for (path, payload, expected) in [
+            ("/api/flows/remove", json!([]), StatusCode::CONFLICT),
+            ("/api/flows/export/har?redact=true", selected, StatusCode::OK),
+        ] {
+            let resp = app.clone().oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string())).unwrap()
+            ).await.unwrap();
+            assert_eq!(resp.status(), expected);
+        }
 
         // 4. GET /api/ca/info & POST /api/ca/regenerate
         let resp = app

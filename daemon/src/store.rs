@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
@@ -187,6 +187,33 @@ pub struct NewFlow {
     pub matched_rule: Option<String>,
 }
 
+#[derive(Deserialize, PartialEq, Eq, Hash, Clone, Copy)]
+pub struct FlowRef {
+    id: u64,
+    timestamp_ms: i64,
+}
+
+impl From<&FlowDetail> for FlowRef {
+    fn from(f: &FlowDetail) -> Self {
+        Self { id: f.id, timestamp_ms: f.timestamp_ms }
+    }
+}
+
+// Check the complete selection under the same lock as the operation. A stale
+// dialog must never expand to all rows or affect a reused id after a restart.
+fn selection(
+    rows: &VecDeque<FlowDetail>,
+    refs: Vec<FlowRef>,
+) -> Result<HashSet<FlowRef>, &'static str> {
+    let selected: HashSet<_> = refs.into_iter().collect();
+    if selected.is_empty()
+        || rows.iter().filter(|f| selected.contains(&FlowRef::from(*f))).count() != selected.len()
+    {
+        return Err("记录已变化，请刷新列表后重试");
+    }
+    Ok(selected)
+}
+
 pub struct FlowStore {
     next_id: AtomicU64,
     max_flows: usize,
@@ -286,6 +313,13 @@ impl FlowStore {
         let count = guard.len();
         guard.clear();
         count
+    }
+
+    pub fn remove_selected(&self, refs: Vec<FlowRef>) -> Result<usize, &'static str> {
+        let mut guard = self.flows.write().unwrap();
+        let selected = selection(&guard, refs)?;
+        guard.retain(|f| !selected.contains(&FlowRef::from(f)));
+        Ok(selected.len())
     }
 
     pub fn get(&self, id: u64) -> Option<FlowDetail> {
@@ -453,7 +487,17 @@ impl FlowStore {
         (matched, total)
     }
 
-    /// Export all stored flows as a standard HAR 1.2 JSON object.
+    pub fn export_selected(&self, refs: Vec<FlowRef>, redact: bool) -> Result<Value, &'static str> {
+        let guard = self.flows.read().unwrap();
+        let selected = selection(&guard, refs)?;
+        let entries = guard.iter()
+            .filter(|f| selected.contains(&FlowRef::from(*f)))
+            .map(|f| flow_to_har_entry(f, redact))
+            .collect();
+        Ok(Self::har_document(entries))
+    }
+
+    #[cfg(test)]
     pub fn export_har(&self) -> Value {
         self.export_har_with_options(false)
     }
@@ -466,6 +510,10 @@ impl FlowStore {
             .map(|f| flow_to_har_entry(f, redact))
             .collect();
 
+        Self::har_document(entries)
+    }
+
+    fn har_document(entries: Vec<Value>) -> Value {
         json!({
             "log": {
                 "version": "1.2",
@@ -1084,6 +1132,16 @@ mod tests {
         assert_eq!(rows.last().unwrap().id, 1);
         assert_eq!(rows.first().unwrap().id, MAX_FLOWS as u64);
 
+        let selected = FlowRef::from(&store.get(ws_id).unwrap());
+        let stale = FlowRef { timestamp_ms: 0, ..selected };
+        assert!(store.remove_selected(vec![]).is_err());
+        assert!(store.remove_selected(vec![selected, stale]).is_err());
+        assert!(store.export_selected(vec![stale], true).is_err());
+        let subset = store.export_selected(vec![selected], true).unwrap();
+        assert_eq!(subset["log"]["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(subset["log"]["entries"][0]["request"]["url"], "wss://ws.chat.com/socket");
+        assert_eq!(store.len(), 2);
+
         // Request body search (ASCII case-insensitive + CJK)
         let (res, total) = store.query(&FlowFilter {
             req_body_q: Some("iphone16".into()),
@@ -1125,6 +1183,9 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(total_res_hdr, 1);
+        assert_eq!(store.remove_selected(vec![selected, selected]), Ok(1));
+        assert_eq!(store.len(), 1);
+        assert!(store.get(ws_id).is_none());
     }
 
     #[test]

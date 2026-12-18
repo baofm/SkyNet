@@ -122,6 +122,11 @@ data class WsFrame(
 )
 
 @Serializable
+data class FlowRef(val id: Long, @SerialName("timestamp_ms") val timestamp: Long) {
+    constructor(flow: FlowSummary) : this(flow.id, flow.timestampMs)
+}
+
+@Serializable
 data class ClearFlowsResponse(
     val ok: Boolean = false,
     val cleared: Int = 0

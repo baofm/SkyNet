@@ -204,9 +204,9 @@ fun SkyNetAppScaffold(viewModel: MainViewModel) {
                     onApplyPreset = { viewModel.applyFilterPreset(it) },
                     onSavePreset = { viewModel.saveCurrentFilterAsPreset(it) },
                     onDeletePreset = { viewModel.deleteFilterPreset(it) },
-                    onClearFlows = { viewModel.clearFlows() },
-                    onExportHar = { redact ->
-                        viewModel.exportHar(redact = redact) { shareIntent: Intent ->
+                    onClearFlows = viewModel::clearFlows,
+                    onExportHar = { rows, redact ->
+                        viewModel.exportHar(rows, redact) { shareIntent: Intent ->
                             context.startActivity(shareIntent)
                         }
                     },
