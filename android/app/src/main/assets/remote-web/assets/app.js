@@ -129,6 +129,9 @@ const state = {
   apps: [],
   appsLoadedForDevice: "",
   appMap: new Map(),
+  appIconUrls: new Map(), // "${deviceId}::${packageName}" -> objectURL | "miss"
+  appIconInFlight: new Set(),
+  appIconObserver: null,
   showSystem: false,
   appFilterTab: "all", // all | selected | user
   appQuery: "",
@@ -5211,6 +5214,7 @@ function hasUnsavedApps() {
 }
 
 function mountAppsPage() {
+  disconnectAppIconObserver();
   const main = $("#main");
   main.innerHTML = `
     <header class="topbar">
@@ -5391,14 +5395,21 @@ function updateAppsUi() {
     return;
   }
 
+  const devId = state.deviceId;
   root.innerHTML = filtered
     .map(app => {
       const checked = state.selectedAppUids.has(app.uid);
       const initial = (app.appName || app.packageName || "?").trim().slice(0, 1).toUpperCase();
+      const iconKey = app.packageName ? `${devId}::${app.packageName}` : "";
+      const cachedUrl = iconKey ? state.appIconUrls.get(iconKey) : null;
+      const hasImg = cachedUrl && cachedUrl !== "miss";
       return `
         <label class="app-card ${checked ? "selected" : ""}">
           <input type="checkbox" data-app-uid="${app.uid}" ${checked ? "checked" : ""} />
-          <span class="app-avatar" style="background:${avatarColor(app.packageName || app.appName)}">${escapeHtml(initial)}</span>
+          <span class="app-avatar ${hasImg ? "has-icon" : ""}" style="background:${avatarColor(app.packageName || app.appName)}" data-app-icon-pkg="${escapeHtml(app.packageName || "")}" data-app-icon-dev="${escapeHtml(devId)}">
+            <span>${escapeHtml(initial)}</span>
+            ${hasImg ? `<img src="${cachedUrl}" alt="" />` : ""}
+          </span>
           <span class="app-info">
             <strong title="${escapeHtml(app.appName)}">${escapeHtml(app.appName)}</strong>
             <small title="${escapeHtml(app.packageName)}">${escapeHtml(app.packageName)} · ${app.uid}</small>
@@ -5407,6 +5418,122 @@ function updateAppsUi() {
         </label>`;
     })
     .join("");
+
+  observeAppIcons(root);
+}
+
+const appIconQueue = [];
+let appIconActive = 0;
+
+function disconnectAppIconObserver() {
+  if (state.appIconObserver) {
+    state.appIconObserver.disconnect();
+    state.appIconObserver = null;
+  }
+  appIconQueue.length = 0;
+}
+
+function observeAppIcons(root) {
+  disconnectAppIconObserver();
+  const nodes = $$("[data-app-icon-pkg]", root).filter(el => {
+    const pkg = el.dataset.appIconPkg;
+    const devId = el.dataset.appIconDev;
+    if (!pkg || !devId) return false;
+    const key = `${devId}::${pkg}`;
+    return !state.appIconUrls.has(key);
+  });
+  if (!nodes.length) return;
+
+  if (typeof IntersectionObserver !== "function") {
+    nodes.forEach(el => enqueueAppIcon(el.dataset.appIconDev, el.dataset.appIconPkg));
+    return;
+  }
+
+  const scrollRoot = $(".main-scroll") || null;
+  const observer = new IntersectionObserver(
+    entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const el = entry.target;
+        observer.unobserve(el);
+        enqueueAppIcon(el.dataset.appIconDev, el.dataset.appIconPkg);
+      }
+    },
+    { root: scrollRoot, rootMargin: "220px 0px" }
+  );
+  state.appIconObserver = observer;
+  nodes.forEach(el => observer.observe(el));
+}
+
+function enqueueAppIcon(devId, pkg) {
+  if (!devId || !pkg) return;
+  const key = `${devId}::${pkg}`;
+  if (state.appIconUrls.has(key) || state.appIconInFlight.has(key)) return;
+  state.appIconInFlight.add(key);
+  appIconQueue.push({ devId, pkg, key });
+  pumpAppIconQueue();
+}
+
+function pumpAppIconQueue() {
+  const MAX_CONCURRENCY = 6;
+  while (appIconActive < MAX_CONCURRENCY && appIconQueue.length > 0) {
+    const job = appIconQueue.shift();
+    appIconActive++;
+    fetchAppIcon(job).finally(() => {
+      appIconActive--;
+      pumpAppIconQueue();
+    });
+  }
+}
+
+async function fetchAppIcon({ devId, pkg, key }) {
+  const dev = findDevice(devId) || getCurrentDevice();
+  if (!dev?.token) {
+    state.appIconInFlight.delete(key);
+    return;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const url = `${dev.address}${API}/apps/icon?package=${encodeURIComponent(pkg)}`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${dev.token}` },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      if (res.status === 404 || res.status === 400) state.appIconUrls.set(key, "miss");
+      return;
+    }
+    const blob = await res.blob();
+    if (!blob.size) {
+      state.appIconUrls.set(key, "miss");
+      return;
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    state.appIconUrls.set(key, objectUrl);
+    applyAppIconToDom(devId, pkg, objectUrl);
+  } catch {
+    // Keep uncached on transient network errors so reopening/re-scrolling can retry.
+  } finally {
+    clearTimeout(timer);
+    state.appIconInFlight.delete(key);
+  }
+}
+
+function applyAppIconToDom(devId, pkg, objectUrl) {
+  const root = $("#app-grid-root");
+  if (!root) return;
+  $$("[data-app-icon-pkg]", root).forEach(el => {
+    if (el.dataset.appIconDev !== devId || el.dataset.appIconPkg !== pkg) return;
+    el.classList.add("has-icon");
+    let img = el.querySelector("img");
+    if (!img) {
+      img = document.createElement("img");
+      img.alt = "";
+      el.appendChild(img);
+    }
+    img.src = objectUrl;
+  });
 }
 
 async function saveApps() {

@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 
 data class AppDisplayInfo(
@@ -29,6 +30,7 @@ class AppInfoCache(private val context: Context) {
     private val uidCache = ConcurrentHashMap<Int, AppDisplayInfo>()
     private val iconCache = ConcurrentHashMap<Int, ImageBitmap>()
     private val iconAttempted = ConcurrentHashMap.newKeySet<Int>()
+    private val pngIconCache = ConcurrentHashMap<String, ByteArray>()
 
     private val _cacheVersion = MutableStateFlow(0)
     val cacheVersion: StateFlow<Int> = _cacheVersion.asStateFlow()
@@ -199,21 +201,48 @@ class AppInfoCache(private val context: Context) {
             byUid.values.sortedWith(compareBy<AppDisplayInfo> { it.isSystem }.thenBy { it.appName.lowercase() })
         }
 
-    private fun drawableToImageBitmap(drawable: Drawable): ImageBitmap {
+    /**
+     * Loads and caches a 96x96 PNG representation of an installed app's launcher icon by package name.
+     */
+    suspend fun loadIconPngForPackage(packageName: String): ByteArray? {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty() || pkg.startsWith("uid.")) return null
+        pngIconCache[pkg]?.let { return it }
+
+        return withContext(Dispatchers.IO) {
+            pngIconCache[pkg]?.let { return@withContext it }
+            val bytes = runCatching {
+                val drawable = pm.getApplicationIcon(pkg)
+                val bitmap = drawableToBitmap(drawable, maxSize = 96)
+                val out = ByteArrayOutputStream(4096)
+                bitmap.compress(Bitmap.CompressFormat.PNG, 90, out)
+                out.toByteArray()
+            }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                if (pngIconCache.size >= 512) pngIconCache.clear()
+                pngIconCache[pkg] = bytes
+            }
+            bytes
+        }
+    }
+
+    private fun drawableToImageBitmap(drawable: Drawable): ImageBitmap =
+        drawableToBitmap(drawable, maxSize = 96).asImageBitmap()
+
+    private fun drawableToBitmap(drawable: Drawable, maxSize: Int): Bitmap {
         if (drawable is BitmapDrawable && drawable.bitmap != null) {
             val bmp = drawable.bitmap
-            if (bmp.width <= 96 && bmp.height <= 96) {
-                return bmp.asImageBitmap()
+            if (bmp.width <= maxSize && bmp.height <= maxSize) {
+                return bmp
             }
-            val scaled = Bitmap.createScaledBitmap(bmp, 96, 96, true)
-            return scaled.asImageBitmap()
+            return Bitmap.createScaledBitmap(bmp, maxSize, maxSize, true)
         }
-        val width = drawable.intrinsicWidth.coerceIn(48, 96)
-        val height = drawable.intrinsicHeight.coerceIn(48, 96)
+        val width = drawable.intrinsicWidth.coerceIn(48, maxSize)
+        val height = drawable.intrinsicHeight.coerceIn(48, maxSize)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         drawable.setBounds(0, 0, canvas.width, canvas.height)
         drawable.draw(canvas)
-        return bitmap.asImageBitmap()
+        return bitmap
     }
 }

@@ -334,7 +334,8 @@ private data class RemoteRequest(
 private data class RemoteResponse(
     val status: Int,
     val contentType: String,
-    val body: ByteArray
+    val body: ByteArray,
+    val cacheControl: String = "no-store"
 ) {
     companion object {
         fun json(status: Int, body: String) = RemoteResponse(
@@ -594,6 +595,7 @@ private class RemoteGateway(
             path.startsWith("/breakpoints/pending/") && path.endsWith("/resolve") && request.method == "POST" ->
                 resolveBreakpoint(path, request)
             path == "/apps" && request.method == "GET" -> listApps(request)
+            path == "/apps/icon" && request.method == "GET" -> appIcon(request)
             path == "/apps/selection" && request.method == "PUT" -> updateAppSelection(request)
             path == "/filter-presets" && request.method == "GET" -> jsonOk(prefs.filterPresets)
             path == "/filter-presets" && request.method == "PUT" -> updateFilterPresets(request)
@@ -1149,6 +1151,15 @@ private class RemoteGateway(
         return jsonOk(AppsResponse(list))
     }
 
+    private suspend fun appIcon(request: RemoteRequest): RemoteResponse {
+        val pkg = request.query["package"]?.trim().orEmpty()
+        if (pkg.isEmpty() || pkg.length > 256 || !pkg.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '-' }) {
+            return error(400, "包名格式错误")
+        }
+        val bytes = apps.loadIconPngForPackage(pkg) ?: return error(404, "未找到应用图标")
+        return RemoteResponse(200, "image/png", bytes, cacheControl = "private, max-age=3600")
+    }
+
     private suspend fun updateAppSelection(request: RemoteRequest): RemoteResponse {
         val update = decode<AppSelectionRequest>(request.body) ?: return error(400, "应用配置格式错误")
         update.mode?.trim()?.lowercase()?.takeIf { it in setOf("whitelist", "blacklist", "all") }?.let {
@@ -1281,7 +1292,7 @@ private fun writeResponse(output: BufferedOutputStream, response: RemoteResponse
         append("HTTP/1.1 ${response.status} $reason\r\n")
         append("Content-Type: ${response.contentType}\r\n")
         append("Content-Length: ${response.body.size}\r\n")
-        append("Cache-Control: no-store\r\n")
+        append("Cache-Control: ${response.cacheControl}\r\n")
         append("Access-Control-Allow-Origin: *\r\n")
         append("Access-Control-Allow-Headers: Authorization, Content-Type\r\n")
         append("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n")
