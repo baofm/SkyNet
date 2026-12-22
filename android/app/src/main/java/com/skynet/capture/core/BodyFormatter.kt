@@ -47,6 +47,7 @@ object BodyFormatter {
     const val MAX_HEX_BYTES: Int = 128 * 1024
     const val MAX_CLIPBOARD_CHARS: Int = 256 * 1024
     private const val MAX_CAPTURE_BYTES = 1024 * 1024
+    private const val MAX_GRPC_WIRE_BYTES = 2 * 1024 * 1024
 
     private const val MAX_LINES_PER_CHUNK = 24
     private const val MAX_CHARS_PER_CHUNK = 2048
@@ -74,14 +75,26 @@ object BodyFormatter {
         val mime = header("content-type")?.substringBefore(';')?.trim()
         val grpcMime = mime.equals("application/grpc", true) || mime.equals("application/grpc+proto", true)
         if (base64.isNotEmpty() && grpcMime) {
-            val (wire, _) = decodeBase64PrefixSafe(base64, MAX_CAPTURE_BYTES)
-            val grpc = GrpcBodyDecoder.decode(wire, header("grpc-encoding"), truncated || wireSize > wire.size || storedBytes > wire.size, protobufMessage)
+            val (wire, _) = decodeBase64PrefixSafe(base64, MAX_GRPC_WIRE_BYTES)
+            val grpc = GrpcBodyDecoder.decode(
+                wire,
+                header("grpc-encoding"),
+                truncated || wireSize > storedBytes,
+                protobufMessage,
+                inputLimited = storedBytes > wire.size
+            )
             return BodyPreview(text, isBinary, grpc.json != null, truncated, storedBytes, grpc)
         }
         val protobufMime = mime?.lowercase(Locale.ROOT) in setOf("application/protobuf", "application/x-protobuf", "application/vnd.google.protobuf")
-        if (base64.isNotEmpty() && (protobufMime || protobufMessage != null)) {
+        if ((protobufMime || protobufMessage != null) &&
+            (base64.isNotEmpty() || (protobufMessage != null && text.isEmpty()))) {
             val (wire, _) = decodeBase64PrefixSafe(base64, MAX_CAPTURE_BYTES)
-            val protobuf = GrpcBodyDecoder.decodeProtobuf(wire, truncated || wireSize > wire.size || storedBytes > wire.size, protobufMessage)
+            val protobuf = GrpcBodyDecoder.decodeProtobuf(
+                wire,
+                truncated || wireSize > storedBytes,
+                protobufMessage,
+                inputLimited = storedBytes > wire.size
+            )
             return BodyPreview(text, isBinary, protobuf.json != null, truncated, storedBytes, protobuf)
         }
         var source = text
@@ -115,7 +128,9 @@ object BodyFormatter {
         cursor: BodyCursor,
         maxHexBytes: Int
     ): FormattedBodyResult {
-        if (body.text.isEmpty() && base64.isEmpty()) return FormattedBodyResult(listOf("(Empty Body)"))
+        if (body.text.isEmpty() && base64.isEmpty() && (mode != BodyViewMode.JSON || body.grpc?.json == null)) {
+            return FormattedBodyResult(listOf("(Empty Body)"))
+        }
         if (mode == BodyViewMode.HEX) {
             val limit = maxHexBytes.coerceIn(1, MAX_HEX_BYTES)
             val bytes = if (base64.isNotEmpty()) {

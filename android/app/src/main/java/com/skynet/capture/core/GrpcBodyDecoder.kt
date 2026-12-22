@@ -18,7 +18,13 @@ internal object GrpcBodyDecoder {
     private const val MAX_DECODED_BYTES = 1024 * 1024
     private const val MAX_FRAMES = 128
 
-    fun decode(wire: ByteArray, encoding: String?, captureTruncated: Boolean, definition: ProtobufMessage? = null): GrpcBodyPreview {
+    fun decode(
+        wire: ByteArray,
+        encoding: String?,
+        captureTruncated: Boolean,
+        definition: ProtobufMessage? = null,
+        inputLimited: Boolean = false
+    ): GrpcBodyPreview {
         val input = ByteBuffer.wrap(wire) // gRPC frame lengths are big-endian.
         val frames = mutableListOf<JsonElement>()
         val parser = ProtobufFields(definition)
@@ -78,6 +84,9 @@ internal object GrpcBodyDecoder {
         } catch (e: IOException) {
             note = e.message ?: "gRPC 消息解码失败"
         }
+        if (inputLimited && !note.contains("已达到预览上限")) {
+            note = if (note.isEmpty()) "已达到预览上限" else "$note；已达到预览上限"
+        }
         if (note.isEmpty() && captureTruncated) note = "正文未保存完整"
         if (frames.isEmpty()) {
             return GrpcBodyPreview(null, "gRPC · ${note.ifEmpty { "没有可预览的消息" }}，可切换到 Hex 查看原始字节。")
@@ -87,20 +96,27 @@ internal object GrpcBodyDecoder {
         return GrpcBodyPreview(json.toString(), if (note.isEmpty()) description else "$description；$note")
     }
 
-    fun decodeProtobuf(wire: ByteArray, captureTruncated: Boolean, definition: ProtobufMessage?): GrpcBodyPreview {
+    fun decodeProtobuf(
+        wire: ByteArray,
+        captureTruncated: Boolean,
+        definition: ProtobufMessage?,
+        inputLimited: Boolean = false
+    ): GrpcBodyPreview {
         val parser = ProtobufFields(definition)
         return try {
             val limited = wire.size > MAX_DECODED_BYTES
             val input = CodedInputStream.newInstance(wire, 0, minOf(wire.size, MAX_DECODED_BYTES))
             val json = parser.message(input, allowPartial = captureTruncated || limited)
             val note = when {
-                limited || parser.exhausted -> "；已达到预览上限"
+                inputLimited || limited || parser.exhausted -> "；已达到预览上限"
                 captureTruncated -> "；正文未保存完整"
                 else -> ""
             }
             GrpcBodyPreview(json.toString(), description(definition, parser, "Protobuf") + note)
         } catch (_: InvalidProtocolBufferException) {
-            GrpcBodyPreview(null, "Protobuf 解码失败，协议可能不匹配，可切换到 Hex 查看原始字节。")
+            val note = if (inputLimited || wire.size > MAX_DECODED_BYTES) "Protobuf 预览达到上限，正文可能不完整。"
+            else "Protobuf 解码失败，协议可能不匹配。"
+            GrpcBodyPreview(null, "$note 可切换到 Hex 查看原始字节。")
         }
     }
 

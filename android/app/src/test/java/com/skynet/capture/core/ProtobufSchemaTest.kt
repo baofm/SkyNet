@@ -192,6 +192,32 @@ class ProtobufSchemaTest {
         assertEquals("\b\u0001", fields.getValue("keyword").jsonPrimitive.content)
         assertEquals(BodyViewMode.JSON, body.defaultMode)
         assertEquals("alpha.search.v1.Reply", schema.message("", true, "alpha.search.v1.Reply")!!.name)
+
+        val empty = BodyFormatter.preparePreview(
+            "", "", true, false, 0,
+            listOf(listOf("content-type", "application/octet-stream")),
+            schema.message("", false, "alpha.search.v1.Request")
+        )
+        assertEquals("{}", empty.jsonText)
+        assertEquals(BodyViewMode.JSON, empty.defaultMode)
+        val emptyPage = BodyFormatter.formatBodyPage(empty, "", BodyViewMode.JSON, BodyCursor(), 4096)
+        assertFalse(emptyPage.chunks.contains("(Empty Body)"))
+        assertTrue(emptyPage.chunks.joinToString("").contains("{}"))
+    }
+
+    @Test fun reportsPreviewLimitSeparatelyFromCaptureTruncation() {
+        val schema = schema()
+        val limit = 1024 * 1024
+        val first = message { writeString(1, "x".repeat(limit - 4)) }
+        assertEquals(limit, first.size)
+        val full = first + message { writeString(1, "tail") }
+        val preview = BodyFormatter.preparePreview(
+            "", Base64.getEncoder().encodeToString(full), true, false, full.size.toLong(),
+            listOf(listOf("content-type", "application/protobuf")),
+            schema.message("", false, "alpha.search.v1.Request")
+        )
+        assertTrue(preview.grpc!!.note.contains("已达到预览上限"))
+        assertFalse(preview.grpc.note.contains("正文未保存完整"))
     }
 
     @Test fun boundsPackedElementsAndPreservesPriorFieldsInTruncatedMessages() {
@@ -207,6 +233,59 @@ class ProtobufSchemaTest {
         val decoded = GrpcBodyDecoder.decodeProtobuf(partial, true, binding)
         assertEquals("""{"keyword":"saved"}""", decoded.json)
         assertTrue(decoded.note.contains("未保存完整"))
+    }
+
+    @Test fun decodesHighEntropyGzipFramesWithinTheDecompressedLimit() {
+        val schema = schema()
+        val decodedLimit = 1024 * 1024
+        val bytes = ByteArray(decodedLimit - 4)
+        java.util.Random(7).nextBytes(bytes)
+        val payload = message { writeByteArray(9, bytes) }
+        assertEquals(decodedLimit, payload.size)
+        val wire = frame(payload)
+        assertTrue(wire.size > decodedLimit)
+        val preview = BodyFormatter.preparePreview(
+            "", Base64.getEncoder().encodeToString(wire), true, false, wire.size.toLong(),
+            listOf(listOf("content-type", "application/grpc"), listOf("grpc-encoding", "gzip")),
+            schema.message("/alpha.search.v1.Search/SearchAll", false)
+        )
+        assertNotNull(preview.grpc!!.json)
+        assertFalse(preview.grpc.note.contains("上限"))
+        val fields = Json.parseToJsonElement(preview.jsonText).jsonObject
+        assertEquals(Base64.getEncoder().encodeToString(bytes), fields.getValue("token").jsonPrimitive.content)
+    }
+
+    @Test fun limitsGrpcFrameCountAndRetainsUnknownLegacyGroups() {
+        val schema = schema()
+        val frames = ByteBuffer.allocate(129 * 5).apply {
+            repeat(129) { put(0); putInt(0) }
+        }.array()
+        val limited = GrpcBodyDecoder.decode(frames, null, false, schema.message("", false, "alpha.search.v1.Request"))
+        assertTrue(limited.note.contains("上限"))
+        assertEquals(128, Json.parseToJsonElement(limited.json!!).jsonArray.size)
+
+        val group = message {
+            writeTag(100, 3)
+            writeString(1, "inside")
+            writeTag(100, 4)
+        }
+        val decoded = GrpcBodyDecoder.decodeProtobuf(group, false, schema.message("", false, "alpha.search.v1.Request"))
+        val fields = Json.parseToJsonElement(decoded.json!!).jsonObject
+        assertEquals("inside", fields.getValue("@unknown").jsonObject
+            .getValue("field_100").jsonObject.getValue("1").jsonPrimitive.content)
+    }
+
+    @Test fun stopsAtNestedMessageDepthLimit() {
+        val recursive = ProtobufSchema.compile(mapOf("node.proto" to """
+            syntax = "proto3";
+            package recursive;
+            message Node { Node child = 1; string value = 2; }
+        """.trimIndent().toByteArray()), temp.root).message("", false, "recursive.Node")
+        var nested = message { writeString(2, "bottom") }
+        repeat(14) { nested = message { writeByteArray(1, nested) } }
+        val decoded = GrpcBodyDecoder.decodeProtobuf(nested, false, recursive)
+        assertTrue(decoded.note.contains("上限"))
+        assertNotNull(decoded.json)
     }
 
     @Test fun resolvesStandardGoogleImportsAndRejectsMissingDependencies() {
@@ -232,9 +311,25 @@ class ProtobufSchemaTest {
         assertEquals(3, ProtobufSchema.compile(files, temp.root).methodCount)
         val unsafe = zip(mapOf("../outside.proto" to "syntax = \"proto3\";".toByteArray()))
         assertThrows(IllegalArgumentException::class.java) { ProtobufSources.readZip(ByteArrayInputStream(unsafe)) }
+        val unsafeIgnoredFile = zip(mapOf("../outside.txt" to "ignored".toByteArray()))
+        assertThrows(IllegalArgumentException::class.java) {
+            ProtobufSources.readZip(ByteArrayInputStream(unsafeIgnoredFile))
+        }
+        val expansionBomb = zip(mapOf("README.txt" to ByteArray(ProtobufSources.MAX_ARCHIVE_UNCOMPRESSED_BYTES + 1)))
+        assertThrows(IllegalArgumentException::class.java) {
+            ProtobufSources.readZip(ByteArrayInputStream(expansionBomb))
+        }
+        val tooManyEntries = zip((0..2048).associate { "asset-$it.txt" to byteArrayOf() })
+        assertThrows(IllegalArgumentException::class.java) {
+            ProtobufSources.readZip(ByteArrayInputStream(tooManyEntries))
+        }
         assertThrows(IllegalArgumentException::class.java) {
             ProtobufSources.readFile(ByteArrayInputStream(ByteArray(ProtobufSchema.MAX_FILE_BYTES + 1)))
         }
+        val tooManySources = (0..ProtobufSchema.MAX_FILES).associate { "$it.proto" to byteArrayOf() }
+        assertThrows(IllegalArgumentException::class.java) { ProtobufSchema.compile(tooManySources, temp.root) }
+        val tooLargeCatalog = (0..4).associate { "$it.proto" to ByteArray(2 * 1024 * 1024) }
+        assertThrows(IllegalArgumentException::class.java) { ProtobufSchema.compile(tooLargeCatalog, temp.root) }
         assertThrows(IllegalArgumentException::class.java) { ProtobufSchema.compile(mapOf("/absolute.proto" to byteArrayOf()), temp.root) }
         assertThrows(Exception::class.java) { ProtobufSchema.compile(mapOf("broken.proto" to "bad!".toByteArray()), temp.root) }
     }

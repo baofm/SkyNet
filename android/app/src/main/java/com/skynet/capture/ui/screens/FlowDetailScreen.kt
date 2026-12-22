@@ -866,7 +866,7 @@ private fun MessageTab(
             }
         }
 
-        if (body.grpc != null || isBinary) {
+        if (body.grpc != null || isBinary || mayUseProtobuf) {
             item(key = "protobuf_type") {
                 TextButton(onClick = { showTypePicker = true }) {
                     Text(if (explicitType == null) "Protobuf 协议：自动匹配 · 选择消息类型" else "消息类型：" + explicitType)
