@@ -36,35 +36,40 @@ internal object GrpcBodyDecoder {
                     note = "已达到预览上限"
                     break
                 }
-                if (input.remaining() < 5) throw EOFException()
+                if (input.remaining() < 5) {
+                    if (inputLimited) {
+                        note = "已达到预览上限"
+                        break
+                    }
+                    throw EOFException()
+                }
                 val flag = input.get().toInt()
                 val length = input.int.toLong() and 0xffffffffL
                 val available = minOf(length, input.remaining().toLong()).toInt()
                 val shortFrame = available.toLong() < length
                 val stream = ByteArrayInputStream(wire, input.position(), available)
                 input.position(input.position() + available)
-                val payload = when (flag) {
-                    0 -> stream
-                    1 -> when (encoding?.trim()?.lowercase()) {
-                        "gzip" -> GZIPInputStream(stream)
-                        "deflate" -> InflaterInputStream(stream)
-                        else -> throw IOException("不支持的 gRPC 压缩编码（${encoding ?: "未声明"}）")
-                    }
-                    else -> throw IOException("无效的 gRPC 帧标志")
-                }
-
                 val output = ByteArrayOutputStream(minOf(available, remainingBytes, 8192))
                 val buffer = ByteArray(8192)
-                payload.use { source ->
-                    try {
+                try {
+                    val payload = when (flag) {
+                        0 -> stream
+                        1 -> when (encoding?.trim()?.lowercase()) {
+                            "gzip" -> GZIPInputStream(stream)
+                            "deflate" -> InflaterInputStream(stream)
+                            else -> throw IOException("不支持的 gRPC 压缩编码（${encoding ?: "未声明"}）")
+                        }
+                        else -> throw IOException("无效的 gRPC 帧标志")
+                    }
+                    payload.use { source ->
                         while (output.size() <= remainingBytes) {
                             val n = source.read(buffer, 0, minOf(buffer.size, remainingBytes + 1 - output.size()))
                             if (n < 0) break
                             output.write(buffer, 0, n)
                         }
-                    } catch (e: EOFException) {
-                        if (!shortFrame) throw e
                     }
+                } catch (e: EOFException) {
+                    if (!shortFrame) throw e
                 }
                 val bytes = output.toByteArray()
                 val size = minOf(bytes.size, remainingBytes)
@@ -73,7 +78,10 @@ internal object GrpcBodyDecoder {
                 val message = parser.message(CodedInputStream.newInstance(bytes, 0, size), 0, shortFrame || limited)
                 if (!message.isEmpty() || (!shortFrame && !limited)) frames.add(message)
                 if (shortFrame || limited || parser.exhausted) {
-                    note = if (shortFrame) "此帧未保存完整" else "已达到预览上限"
+                    note = when {
+                        limited || parser.exhausted || (shortFrame && inputLimited) -> "已达到预览上限"
+                        else -> "此帧未保存完整"
+                    }
                     break
                 }
             }
@@ -105,8 +113,14 @@ internal object GrpcBodyDecoder {
         val parser = ProtobufFields(definition)
         return try {
             val limited = wire.size > MAX_DECODED_BYTES
+            val allowPartial = captureTruncated || limited || inputLimited
             val input = CodedInputStream.newInstance(wire, 0, minOf(wire.size, MAX_DECODED_BYTES))
-            val json = parser.message(input, allowPartial = captureTruncated || limited)
+            val json = parser.message(input, allowPartial = allowPartial)
+            if (json.isEmpty() && wire.isNotEmpty() && allowPartial) {
+                val reason = if (inputLimited || limited) "Protobuf 预览达到上限，正文可能不完整。"
+                else "Protobuf 正文未保存完整，无法预览。"
+                return GrpcBodyPreview(null, "$reason 可切换到 Hex 查看原始字节。")
+            }
             val note = when {
                 inputLimited || limited || parser.exhausted -> "；已达到预览上限"
                 captureTruncated -> "；正文未保存完整"

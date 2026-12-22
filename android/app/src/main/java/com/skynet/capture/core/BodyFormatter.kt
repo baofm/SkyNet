@@ -75,25 +75,25 @@ object BodyFormatter {
         val mime = header("content-type")?.substringBefore(';')?.trim()
         val grpcMime = mime.equals("application/grpc", true) || mime.equals("application/grpc+proto", true)
         if (base64.isNotEmpty() && grpcMime) {
-            val (wire, _) = decodeBase64PrefixSafe(base64, MAX_GRPC_WIRE_BYTES)
+            val (wire, total) = decodeBase64PrefixSafe(base64, MAX_GRPC_WIRE_BYTES)
             val grpc = GrpcBodyDecoder.decode(
                 wire,
                 header("grpc-encoding"),
                 truncated || wireSize > storedBytes,
                 protobufMessage,
-                inputLimited = storedBytes > wire.size
+                inputLimited = wire.isNotEmpty() && total > wire.size
             )
             return BodyPreview(text, isBinary, grpc.json != null, truncated, storedBytes, grpc)
         }
         val protobufMime = mime?.lowercase(Locale.ROOT) in setOf("application/protobuf", "application/x-protobuf", "application/vnd.google.protobuf")
-        if ((protobufMime || protobufMessage != null) &&
-            (base64.isNotEmpty() || (protobufMessage != null && text.isEmpty()))) {
-            val (wire, _) = decodeBase64PrefixSafe(base64, MAX_CAPTURE_BYTES)
+        val emptyRawProtobuf = !grpcMime && protobufMessage != null && base64.isEmpty() && text.isEmpty() && wireSize == 0L && !truncated
+        if (!grpcMime && (protobufMime || protobufMessage != null) && (base64.isNotEmpty() || emptyRawProtobuf)) {
+            val (wire, total) = decodeBase64PrefixSafe(base64, MAX_CAPTURE_BYTES)
             val protobuf = GrpcBodyDecoder.decodeProtobuf(
                 wire,
                 truncated || wireSize > storedBytes,
                 protobufMessage,
-                inputLimited = storedBytes > wire.size
+                inputLimited = wire.isNotEmpty() && total > wire.size
             )
             return BodyPreview(text, isBinary, protobuf.json != null, truncated, storedBytes, protobuf)
         }

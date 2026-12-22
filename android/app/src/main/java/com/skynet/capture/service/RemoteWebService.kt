@@ -885,10 +885,10 @@ private class RemoteGateway(
         val isBinary = if (response) detail.resIsBinary else detail.reqIsBinary
         val truncated = if (response) detail.resTextTruncated else detail.reqTextTruncated
         val size = if (response) detail.resSize else detail.reqSize
-        if (text.isEmpty() && base64.isEmpty()) return null
-
         val explicitType = schemaStore?.selectedType(detail.host, detail.path, response)
         val protoMsg = schema?.message(detail.path, response, explicitType)
+        if (text.isEmpty() && base64.isEmpty() && (protoMsg == null || size > 0L || truncated == true)) return null
+
         val preview = BodyFormatter.preparePreview(text, base64, isBinary, truncated, size, headers, protoMsg)
         val grpc = preview.grpc
         if (grpc != null) {

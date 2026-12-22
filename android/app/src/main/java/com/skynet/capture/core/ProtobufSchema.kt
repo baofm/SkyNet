@@ -31,7 +31,7 @@ class ProtobufSchema private constructor(private val schema: Schema) {
         const val MAX_FILE_BYTES = 2 * 1024 * 1024
 
         fun validatePath(path: String): String {
-            require(path.isNotEmpty() && !path.startsWith('/') && ':' !in path && '\\' !in path &&
+            require(path.isNotEmpty() && !path.startsWith('/') && ':' !in path && '\\' !in path && '\u0000' !in path &&
                 path.split('/').none { it.isEmpty() || it == "." || it == ".." }) { "无效的协议文件路径: " + path }
             require(path.endsWith(".proto", true)) { "只支持 .proto 文件" }
             return path

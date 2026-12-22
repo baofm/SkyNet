@@ -194,7 +194,7 @@ class ProtobufSchemaTest {
         assertEquals("alpha.search.v1.Reply", schema.message("", true, "alpha.search.v1.Reply")!!.name)
 
         val empty = BodyFormatter.preparePreview(
-            "", "", true, false, 0,
+            "", "", false, false, 0,
             listOf(listOf("content-type", "application/octet-stream")),
             schema.message("", false, "alpha.search.v1.Request")
         )
@@ -203,10 +203,34 @@ class ProtobufSchemaTest {
         val emptyPage = BodyFormatter.formatBodyPage(empty, "", BodyViewMode.JSON, BodyCursor(), 4096)
         assertFalse(emptyPage.chunks.contains("(Empty Body)"))
         assertTrue(emptyPage.chunks.joinToString("").contains("{}"))
+
+        // 0-byte gRPC (e.g. Trailers-Only error) must not fall through to raw Protobuf and fabricate "{}".
+        val emptyGrpc = BodyFormatter.preparePreview(
+            "", "", false, false, 0,
+            listOf(listOf("content-type", "application/grpc")),
+            schema.message("/alpha.search.v1.Search/SearchAll", true)
+        )
+        assertNull(emptyGrpc.grpc)
+        assertEquals(listOf("(Empty Body)"), BodyFormatter.formatBodyPage(emptyGrpc, "", BodyViewMode.JSON, BodyCursor(), 4096).chunks)
+
+        // Missing/uncaptured raw Protobuf body (wireSize > 0 or truncated) must not fabricate "{}".
+        val missingRaw = BodyFormatter.preparePreview(
+            "", "", true, false, 500,
+            listOf(listOf("content-type", "application/protobuf")),
+            schema.message("", false, "alpha.search.v1.Request")
+        )
+        assertNull(missingRaw.grpc)
+        val truncatedEmptyRaw = BodyFormatter.preparePreview(
+            "", "", true, true, 0,
+            listOf(listOf("content-type", "application/protobuf")),
+            schema.message("", false, "alpha.search.v1.Request")
+        )
+        assertNull(truncatedEmptyRaw.grpc)
     }
 
     @Test fun reportsPreviewLimitSeparatelyFromCaptureTruncation() {
         val schema = schema()
+        val binding = schema.message("", false, "alpha.search.v1.Request")
         val limit = 1024 * 1024
         val first = message { writeString(1, "x".repeat(limit - 4)) }
         assertEquals(limit, first.size)
@@ -214,10 +238,43 @@ class ProtobufSchemaTest {
         val preview = BodyFormatter.preparePreview(
             "", Base64.getEncoder().encodeToString(full), true, false, full.size.toLong(),
             listOf(listOf("content-type", "application/protobuf")),
-            schema.message("", false, "alpha.search.v1.Request")
+            binding
         )
         assertTrue(preview.grpc!!.note.contains("已达到预览上限"))
         assertFalse(preview.grpc.note.contains("正文未保存完整"))
+
+        // When a field straddles the 1 MiB input limit, earlier complete fields must still be preserved.
+        val straddling = message {
+            writeString(1, "preserved")
+            writeByteArray(9, ByteArray(limit + 128))
+        }
+        val partialPreview = BodyFormatter.preparePreview(
+            "", Base64.getEncoder().encodeToString(straddling), true, false, straddling.size.toLong(),
+            listOf(listOf("content-type", "application/protobuf")),
+            binding
+        )
+        assertNotNull(partialPreview.grpc!!.json)
+        assertEquals("preserved", Json.parseToJsonElement(partialPreview.jsonText).jsonObject.getValue("keyword").jsonPrimitive.content)
+        assertTrue(partialPreview.grpc.note.contains("已达到预览上限"))
+        assertFalse(partialPreview.grpc.note.contains("正文未保存完整"))
+
+        // When the very first field exceeds 1 MiB, report the preview limit instead of fabricating "{}".
+        val singleHugeField = message { writeByteArray(9, ByteArray(limit + 128)) }
+        val unreadablePreview = BodyFormatter.preparePreview(
+            "", Base64.getEncoder().encodeToString(singleHugeField), true, false, singleHugeField.size.toLong(),
+            listOf(listOf("content-type", "application/protobuf")),
+            binding
+        )
+        assertNull(unreadablePreview.grpc!!.json)
+        assertTrue(unreadablePreview.grpc.note.contains("预览达到上限"))
+
+        // Malformed Base64 must not be misreported as reaching the preview limit.
+        val invalidB64 = BodyFormatter.preparePreview(
+            "", "!!!not-valid-base64!!!", true, false, 16,
+            listOf(listOf("content-type", "application/protobuf")),
+            binding
+        )
+        assertFalse(invalidB64.grpc!!.note.contains("上限"))
     }
 
     @Test fun boundsPackedElementsAndPreservesPriorFieldsInTruncatedMessages() {
@@ -257,10 +314,11 @@ class ProtobufSchemaTest {
 
     @Test fun limitsGrpcFrameCountAndRetainsUnknownLegacyGroups() {
         val schema = schema()
+        val binding = schema.message("", false, "alpha.search.v1.Request")
         val frames = ByteBuffer.allocate(129 * 5).apply {
             repeat(129) { put(0); putInt(0) }
         }.array()
-        val limited = GrpcBodyDecoder.decode(frames, null, false, schema.message("", false, "alpha.search.v1.Request"))
+        val limited = GrpcBodyDecoder.decode(frames, null, false, binding)
         assertTrue(limited.note.contains("上限"))
         assertEquals(128, Json.parseToJsonElement(limited.json!!).jsonArray.size)
 
@@ -269,10 +327,83 @@ class ProtobufSchemaTest {
             writeString(1, "inside")
             writeTag(100, 4)
         }
-        val decoded = GrpcBodyDecoder.decodeProtobuf(group, false, schema.message("", false, "alpha.search.v1.Request"))
+        val decoded = GrpcBodyDecoder.decodeProtobuf(group, false, binding)
         val fields = Json.parseToJsonElement(decoded.json!!).jsonObject
         assertEquals("inside", fields.getValue("@unknown").jsonObject
             .getValue("field_100").jsonObject.getValue("1").jsonPrimitive.content)
+
+        // Truncated field inside a group under allowPartial must not leak trailing bytes into the parent message.
+        val truncatedGroup = message {
+            writeTag(100, 3)
+            writeString(1, "inside")
+            writeTag(2, 2)
+            writeUInt32NoTag(100)
+            // Trailing unread bytes that look like top-level field 1 ("keyword" = "leak").
+            writeString(1, "leak")
+        }
+        val partialGroup = GrpcBodyDecoder.decodeProtobuf(truncatedGroup, captureTruncated = true, binding)
+        val partialFields = Json.parseToJsonElement(partialGroup.json!!).jsonObject
+        assertFalse(partialFields.containsKey("keyword"))
+        assertEquals("inside", partialFields.getValue("@unknown").jsonObject
+            .getValue("field_100").jsonObject.getValue("1").jsonPrimitive.content)
+
+        // Deeply nested valid legacy groups (> 12 levels) are skipped iteratively and preserve sibling fields.
+        val deepClosedGroup = message {
+            repeat(15) { writeTag(100, 3) }
+            writeString(1, "deep")
+            repeat(15) { writeTag(100, 4) }
+            writeString(1, "after")
+        }
+        val deepDecoded = GrpcBodyDecoder.decodeProtobuf(deepClosedGroup, false, binding)
+        assertTrue(deepDecoded.note.contains("已达到预览上限"))
+        assertEquals("after", Json.parseToJsonElement(deepDecoded.json!!).jsonObject.getValue("keyword").jsonPrimitive.content)
+
+        // Unclosed legacy groups must still fail even after an earlier deep field triggered MAX_DEPTH.
+        val unclosedAfterDeep = message {
+            repeat(14) { writeTag(100, 3) }
+            writeTag(100, 4) // closes only the innermost group; 13 outer groups remain unclosed
+        }
+        assertNull(GrpcBodyDecoder.decodeProtobuf(unclosedAfterDeep, false, binding).json)
+
+        // Failed speculative parsing of wire-type-2 bytes containing nested group tags must fall back to base64
+        // without falsely marking the message as hitting the preview limit.
+        val opaqueBlob = message { writeByteArray(99, unclosedAfterDeep) }
+        val opaqueDecoded = GrpcBodyDecoder.decodeProtobuf(opaqueBlob, false, binding)
+        assertNotNull(opaqueDecoded.json)
+        assertFalse(opaqueDecoded.note.contains("上限"))
+        assertTrue(Json.parseToJsonElement(opaqueDecoded.json!!).jsonObject
+            .getValue("@unknown").jsonObject.getValue("field_99").jsonObject.containsKey("base64"))
+    }
+
+    @Test fun reportsGrpcInputLimitWithoutFalseCaptureTruncation() {
+        val schema = schema()
+        val binding = schema.message("/alpha.search.v1.Search/SearchAll", false)
+        val firstPayload = message { writeString(1, "first") }
+        val firstFrame = ByteBuffer.allocate(5 + firstPayload.size).put(0).putInt(firstPayload.size).put(firstPayload).array()
+        val oversizedSecondPayload = message {
+            writeString(1, "second")
+            writeByteArray(9, ByteArray(2 * 1024 * 1024))
+        }
+        val secondFrame = ByteBuffer.allocate(5 + oversizedSecondPayload.size)
+            .put(0).putInt(oversizedSecondPayload.size).put(oversizedSecondPayload).array()
+        val wire = firstFrame + secondFrame
+        val preview = BodyFormatter.preparePreview(
+            "", Base64.getEncoder().encodeToString(wire), true, false, wire.size.toLong(),
+            listOf(listOf("content-type", "application/grpc")),
+            binding
+        )
+        assertNotNull(preview.grpc!!.json)
+        assertTrue(preview.grpc.note.contains("已达到预览上限"))
+        assertFalse(preview.grpc.note.contains("未保存完整"))
+        assertFalse(preview.grpc.note.contains("帧不完整"))
+
+        // If the 2 MiB input cutoff lands inside a trailing frame header (< 5 bytes), report preview limit only.
+        val trailingHeaderCut = firstFrame + byteArrayOf(0, 0, 1)
+        val cutHeader = GrpcBodyDecoder.decode(trailingHeaderCut, null, captureTruncated = false, binding, inputLimited = true)
+        assertNotNull(cutHeader.json)
+        assertTrue(cutHeader.note.contains("已达到预览上限"))
+        assertFalse(cutHeader.note.contains("帧不完整"))
+        assertFalse(cutHeader.note.contains("未保存完整"))
     }
 
     @Test fun stopsAtNestedMessageDepthLimit() {
@@ -286,6 +417,13 @@ class ProtobufSchemaTest {
         val decoded = GrpcBodyDecoder.decodeProtobuf(nested, false, recursive)
         assertTrue(decoded.note.contains("上限"))
         assertNotNull(decoded.json)
+
+        // An unclosed legacy group after hitting MAX_DEPTH on an earlier field must still be rejected.
+        val withUnclosedGroup = nested + message {
+            writeTag(100, 3)
+            writeString(1, "unclosed")
+        }
+        assertNull(GrpcBodyDecoder.decodeProtobuf(withUnclosedGroup, false, recursive).json)
     }
 
     @Test fun resolvesStandardGoogleImportsAndRejectsMissingDependencies() {
@@ -331,6 +469,7 @@ class ProtobufSchemaTest {
         val tooLargeCatalog = (0..4).associate { "$it.proto" to ByteArray(2 * 1024 * 1024) }
         assertThrows(IllegalArgumentException::class.java) { ProtobufSchema.compile(tooLargeCatalog, temp.root) }
         assertThrows(IllegalArgumentException::class.java) { ProtobufSchema.compile(mapOf("/absolute.proto" to byteArrayOf()), temp.root) }
+        assertThrows(IllegalArgumentException::class.java) { ProtobufSchema.compile(mapOf("bad\u0000.proto" to byteArrayOf()), temp.root) }
         assertThrows(Exception::class.java) { ProtobufSchema.compile(mapOf("broken.proto" to "bad!".toByteArray()), temp.root) }
     }
 }

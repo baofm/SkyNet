@@ -588,7 +588,11 @@ private fun MessageTab(
     val mayUseProtobuf = remember(isBinary, explicitType, headers) {
         isBinary || explicitType != null || headers.any { header ->
             header.firstOrNull().equals("content-type", ignoreCase = true) &&
-                header.getOrNull(1)?.let { it.contains("grpc", ignoreCase = true) || it.contains("protobuf", ignoreCase = true) } == true
+                header.getOrNull(1)?.let {
+                    it.contains("grpc", ignoreCase = true) ||
+                        it.contains("protobuf", ignoreCase = true) ||
+                        it.contains("octet-stream", ignoreCase = true)
+                } == true
         }
     }
     val prepared by produceState<BodyPreview?>(
@@ -866,7 +870,7 @@ private fun MessageTab(
             }
         }
 
-        if (body.grpc != null || isBinary || mayUseProtobuf) {
+        if (body.grpc != null || mayUseProtobuf) {
             item(key = "protobuf_type") {
                 TextButton(onClick = { showTypePicker = true }) {
                     Text(if (explicitType == null) "Protobuf 协议：自动匹配 · 选择消息类型" else "消息类型：" + explicitType)

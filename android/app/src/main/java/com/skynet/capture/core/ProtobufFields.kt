@@ -16,6 +16,7 @@ import java.util.Base64
 /** One budget covers all frames, nested messages, map entries and packed elements. */
 internal class ProtobufFields(private val definition: ProtobufMessage?) {
     private var remaining = 16_384
+    private var abortedStream: CodedInputStream? = null
     private val messages = mutableMapOf<String, ProtobufMessage>()
     var exhausted = false
         private set
@@ -36,8 +37,13 @@ internal class ProtobufFields(private val definition: ProtobufMessage?) {
         val repeated = mutableMapOf<String, MutableList<JsonElement>>()
         val maps = mutableMapOf<String, MutableMap<String, JsonElement>>()
         var groupEnded = endGroupNumber == null
+        var budgetStopped = false
         try {
-            while (!input.isAtEnd && takeField()) {
+            while (abortedStream !== input && !input.isAtEnd) {
+                if (!takeField()) {
+                    budgetStopped = true
+                    break
+                }
                 val tag = input.readTag()
                 val number = WireFormat.getTagFieldNumber(tag)
                 val wire = WireFormat.getTagWireType(tag)
@@ -99,9 +105,11 @@ internal class ProtobufFields(private val definition: ProtobufMessage?) {
             }
         } catch (e: InvalidProtocolBufferException) {
             if (!allowPartial) throw e
+            abortedStream = input
         }
-        if (!groupEnded && !allowPartial && !exhausted) {
-            throw InvalidProtocolBufferException("Unexpected end of group")
+        if (!groupEnded && !budgetStopped) {
+            if (!allowPartial) throw InvalidProtocolBufferException("Unexpected end of group")
+            abortedStream = input
         }
         val extra = JsonObject(unknown.mapValues { (_, values) -> values.singleOrNull() ?: JsonArray(values) })
         if (binding == null) return extra
@@ -223,9 +231,11 @@ internal class ProtobufFields(private val definition: ProtobufMessage?) {
                 val text = bytes.toStringUtf8()
                 EncodedJsonPreview.value(text) ?: JsonPrimitive(text)
             } else if (depth < MAX_DEPTH) {
+                val previousExhausted = exhausted
                 try {
                     message(bytes.newCodedInput(), depth + 1, binding = null)
                 } catch (_: InvalidProtocolBufferException) {
+                    if (remaining > 0) exhausted = previousExhausted
                     base64(bytes)
                 }
             } else base64(bytes)
@@ -243,9 +253,18 @@ internal class ProtobufFields(private val definition: ProtobufMessage?) {
     /** Skip a legacy group iteratively so deeply nested input cannot consume the call stack. */
     private fun skipGroup(input: CodedInputStream, firstNumber: Int) {
         val groups = mutableListOf(firstNumber)
-        while (groups.isNotEmpty() && takeField()) {
+        var reachedEnd = false
+        while (groups.isNotEmpty()) {
+            if (input.isAtEnd) {
+                reachedEnd = true
+                break
+            }
+            if (!takeField()) break
             val tag = input.readTag()
-            if (tag == 0) break
+            if (tag == 0) {
+                reachedEnd = true
+                break
+            }
             val number = WireFormat.getTagFieldNumber(tag)
             when (WireFormat.getTagWireType(tag)) {
                 WireFormat.WIRETYPE_START_GROUP -> groups += number
@@ -256,7 +275,7 @@ internal class ProtobufFields(private val definition: ProtobufMessage?) {
                 else -> if (!input.skipField(tag)) throw InvalidProtocolBufferException("Unexpected end-group tag")
             }
         }
-        if (groups.isNotEmpty() && !exhausted) throw InvalidProtocolBufferException("Unexpected end of group")
+        if (groups.isNotEmpty() && reachedEnd) throw InvalidProtocolBufferException("Unexpected end of group")
     }
 
     private fun base64(bytes: ByteString) = JsonObject(mapOf("base64" to JsonPrimitive(Base64.getEncoder().encodeToString(bytes.toByteArray()))))
